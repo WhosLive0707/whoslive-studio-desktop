@@ -472,6 +472,7 @@ function applyTransform(it, force = false) {
   const layer = it.region ? (clipLayer(it.layer, size, it.region) ?? { ...it.layer, sound: null, visible: false }) : it.layer;
   const factor = layer.sound ? (st.factors.get(it.layer.id) ?? 1) : 1;
   const t = itemTransform(layer, size, factor);
+  setSelected(it);
   if (!force && sameTransform(it.last, t)) return;
   const item = it.item;
   item.deferUpdateBegin();
@@ -489,6 +490,18 @@ function applyTransform(it, force = false) {
     item.deferUpdateEnd();
   }
   it.last = t;
+}
+
+/** Studio's selected layer: OBS draws its own selection box and handles around it in the preview (never in the stream). */
+function setSelected(it) {
+  const want = it.layer.selected === true;
+  if (it.selectedNow === want) return;
+  try {
+    it.item.selected = want;
+    it.selectedNow = want;
+  } catch {
+    /* removed meanwhile */
+  }
 }
 
 /**
@@ -621,7 +634,8 @@ function preview({ hwnd, rect, show }) {
   if (!st.display) {
     st.display = "wl-preview";
     osn.NodeObs.OBS_content_createDisplay(handleBuffer(hwnd), st.display, OBS.renderMain, false, st.ctx);
-    osn.NodeObs.OBS_content_setShouldDrawUI(st.display, false);
+    // OBS's own editing UI in the preview: the selection box and handles around the selected layer, as in OBS.
+    osn.NodeObs.OBS_content_setShouldDrawUI(st.display, true);
     osn.NodeObs.OBS_content_setPaddingSize(st.display, 0);
     osn.NodeObs.OBS_content_setPaddingColor(st.display, 5, 7, 15);
   }
