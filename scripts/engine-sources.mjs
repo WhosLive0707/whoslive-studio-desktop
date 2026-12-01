@@ -82,7 +82,8 @@ try {
   await cp(path.join(ROOT, "LICENSES/THIRD-PARTY-NOTICES.txt"), path.join(top, "THIRD-PARTY-NOTICES.txt"));
   await cp(path.join(ROOT, "LICENSES/texts"), path.join(top, "texts"), { recursive: true });
   await mkdir(path.dirname(out), { recursive: true });
-  execFileSync("tar", ["-czf", out, "-C", work, name], { stdio: "inherit" });
+  // A relative archive name, run from its folder: Git for Windows' GNU tar reads "D:\..." in -f as a remote host "D".
+  execFileSync("tar", ["-czf", path.basename(out), "-C", work, name], { cwd: path.dirname(out), stdio: "inherit" });
   await writeFile(stamp, manifestSum);
   console.log(`${path.relative(ROOT, out)}: ${((await stat(out)).size / 1048576).toFixed(1)} MB`);
 } finally {
