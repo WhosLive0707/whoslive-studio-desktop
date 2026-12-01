@@ -48,11 +48,9 @@ jobs:
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "$WL_CHANNEL $v"
 
-      # OBS's engine (obs-studio-node, pinned and checksum checked) goes into the Beta build: it captures with OBS's
-      # game capture and encodes with OBS's encoders on the graphics card. The official build gets it once Beta has
-      # proven it.
-      - name: Fetch OBS's engine (Beta only)
-        if: env.WL_CHANNEL == 'dev'
+      # OBS's engine (obs-studio-node, pinned and checksum checked) goes into every build, Beta and official: it captures
+      # with OBS's game capture and encodes with OBS's encoders on the graphics card.
+      - name: Fetch OBS's engine
         run: node scripts/fetch-osn.mjs
 
       - name: Build and sign the installer
@@ -72,7 +70,7 @@ jobs:
           test -f "release/$exe" && test -f "release/$exe.blockmap"
           grep -qx "version: $V" release/latest.yml
           grep -q "path: $exe" release/latest.yml
-          if [ "$WL_CHANNEL" = dev ]; then test -f vendor/obs-studio-node/obs64.exe; fi
+          test -f vendor/obs-studio-node/obs64.exe
 
       - name: Publish prod
         if: env.WL_CHANNEL == 'prod'
