@@ -112,7 +112,9 @@ export class AppUpdates {
     this.restarting = false;
     // The installer starts before the app quits, so the engine must be gone first (main.js ENGINE_QUIT_MS).
     await Promise.resolve(this.env.beforeInstall?.()).catch(() => undefined);
-    this.env.updater.quitAndInstall(true, true);
+    // Not silent: the installer's progress bar shows while it works (the engine makes it 30-60 s), and it opens the
+    // new version when done. Updates skip its license page.
+    this.env.updater.quitAndInstall(false, true);
   }
   set(s) {
     this.state = s;
