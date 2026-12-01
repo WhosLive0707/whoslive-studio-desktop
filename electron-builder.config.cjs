@@ -18,6 +18,10 @@ module.exports = {
   productName: ch.productName,
   directories: { output: "release", buildResources: "assets" },
   files: ["dist/**/*", "package.json"],
+  // The app's license, the installer's license page and every third-party notice ship next to WhosLive Studio.exe
+  // (LICENSES/: THIRD-PARTY-NOTICES.txt, the license texts, components.json). Electron adds LICENSE.electron.txt and
+  // LICENSES.chromium.html itself.
+  extraFiles: [{ from: "LICENSE", to: "LICENSE.txt" }, "AGREEMENT.txt", { from: "LICENSES", to: "LICENSES" }],
   ...(withEngine ? { extraResources: [{ from: "vendor/obs-studio-node", to: "obs-studio-node", filter: ["**/*", "!**/*.pdb"] }] } : {}),
   extraMetadata: { name: ch.name, productName: ch.productName },
   win: {
@@ -31,7 +35,10 @@ module.exports = {
       certificateProfileName: "WhosLiveStudio",
     },
   },
-  nsis: { artifactName: ch.artifact },
+  nsis: { artifactName: ch.artifact, license: "AGREEMENT.txt" },
+  // The official app can't be run as plain Node or with a debugger (Electron fuses, set before signing). Beta keeps
+  // them: diagnosing a creator's PC needs DevTools there.
+  ...(key === "prod" ? { electronFuses: { runAsNode: false, enableNodeOptionsEnvironmentVariable: false, enableNodeCliInspectArguments: false } } : {}),
   detectUpdateChannel: false,
   publish:
     key === "prod"

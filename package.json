@@ -5,7 +5,7 @@
   "private": true,
   "description": "WhosLive Studio for Windows and macOS: Studio in its own window, with browser sources, OBS import and full screen, window and system audio capture.",
   "author": "WhosLive, Inc.",
-  "license": "UNLICENSED",
+  "license": "GPL-3.0-or-later",
   "main": "dist/main.cjs",
   "scripts": {
     "build": "node build.mjs",

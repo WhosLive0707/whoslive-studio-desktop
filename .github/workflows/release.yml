@@ -53,12 +53,33 @@ jobs:
       - name: Fetch OBS's engine
         run: node scripts/fetch-osn.mjs
 
+      # OBS's engine is GPL, FFmpeg GPL-3.0: no build ships without the app's license, the installer's license page and
+      # a notice for every component of the exact engine fetched above. --check also fails when a shipped engine binary
+      # has no entry in LICENSES/components.json or a plugin fetch-osn.mjs removes is still there.
+      - name: Check the license files
+        run: node scripts/third-party-licenses.mjs --check
+
+      # The engine's source bundle depends only on components.json: built once per change, then reused.
+      - uses: actions/cache@v4
+        with:
+          path: sources
+          key: engine-sources-${{ hashFiles('LICENSES/components.json', 'scripts/engine-sources.mjs') }}
+
       - name: Build and sign the installer
         run: npm run dist
         env:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+
+      # The corresponding source the GPL, LGPL and MPL require, attached to the release below next to the installer: the
+      # engine's components at the commits it was built from, and this build's own app source.
+      - name: Pack the source
+        env:
+          V: ${{ steps.v.outputs.version }}
+        run: |
+          node scripts/engine-sources.mjs
+          git archive --format=tar.gz --prefix="whoslive-studio-desktop-$V/" -o "sources/whoslive-studio-desktop-$V-source.tar.gz" "$GITHUB_SHA"
 
       # The update feed must name this build, or installed copies never see it.
       - name: Check the installer and its feed
@@ -71,23 +92,39 @@ jobs:
           grep -qx "version: $V" release/latest.yml
           grep -q "path: $exe" release/latest.yml
           test -f vendor/obs-studio-node/obs64.exe
+          osn=$(node -p "require('./LICENSES/components.json').engine.version")
+          test -f "sources/engine-sources-$osn.tar.gz" && test -f "sources/whoslive-studio-desktop-$V-source.tar.gz"
+          for f in LICENSE.txt AGREEMENT.txt LICENSES/THIRD-PARTY-NOTICES.txt LICENSE.electron.txt LICENSES.chromium.html resources/obs-studio-node/CHROMIUM-CREDITS.html; do
+            test -f "release/win-unpacked/$f" || { echo "missing from the installed app: $f"; exit 1; }
+          done
 
       - name: Publish prod
         if: env.WL_CHANNEL == 'prod'
         env:
           V: ${{ steps.v.outputs.version }}
         run: |
-          gh release create "v$V" release/WhosLive-Studio-Setup.exe release/WhosLive-Studio-Setup.exe.blockmap release/latest.yml \
-            --target "$GITHUB_SHA" --title "WhosLive Studio $V" --latest --notes "Download WhosLive-Studio-Setup.exe below, run it, and Studio installs and opens. Installed copies update themselves."
+          osn=$(node -p "require('./LICENSES/components.json').engine.version")
+          notes="Download WhosLive-Studio-Setup.exe below, run it, and Studio installs and opens. Installed copies update themselves.
+
+          WhosLive Studio is free software under the GNU GPL, version 3 or later, without any warranty. Source: whoslive-studio-desktop-$V-source.tar.gz below is this build's app; engine-sources-$osn.tar.gz is the complete source of OBS's engine, FFmpeg, x264 and the other components it ships. Licenses and notices: the LICENSES folder next to the app, or Help, Open-source licenses."
+          gh release create "v$V" release/WhosLive-Studio-Setup.exe release/WhosLive-Studio-Setup.exe.blockmap release/latest.yml "sources/engine-sources-$osn.tar.gz" "sources/whoslive-studio-desktop-$V-source.tar.gz" \
+            --target "$GITHUB_SHA" --title "WhosLive Studio $V" --latest --notes "$notes"
 
       # The installer goes up before latest.yml, so the feed never names a file that isn't there yet.
       - name: Publish dev
         if: env.WL_CHANNEL == 'dev'
+        env:
+          V: ${{ steps.v.outputs.version }}
         run: |
-          notes="BETA, not the official app. Opens beta.whoslive.io/studio. Download WhosLive-Studio-Beta-Setup.exe below. It installs next to WhosLive Studio and updates itself. The official app: the latest release."
+          osn=$(node -p "require('./LICENSES/components.json').engine.version")
+          notes="BETA, not the official app. Opens beta.whoslive.io/studio. Download WhosLive-Studio-Beta-Setup.exe below. It installs next to WhosLive Studio and updates itself. The official app: the latest release.
+
+          WhosLive Studio is free software under the GNU GPL, version 3 or later, without any warranty. Source: whoslive-studio-desktop-source.tar.gz below is this build's app ($GITHUB_SHA); engine-sources-$osn.tar.gz is the complete source of OBS's engine, FFmpeg, x264 and the other components it ships."
           gh release view dev >/dev/null 2>&1 || gh release create dev --prerelease --target "$GITHUB_SHA" --title "WhosLive Studio Beta" --notes "$notes"
           gh release edit dev --prerelease --title "WhosLive Studio Beta" --notes "$notes"
           gh release upload dev release/WhosLive-Studio-Beta-Setup.exe release/WhosLive-Studio-Beta-Setup.exe.blockmap --clobber
+          cp "sources/whoslive-studio-desktop-$V-source.tar.gz" sources/whoslive-studio-desktop-source.tar.gz
+          gh release upload dev "sources/engine-sources-$osn.tar.gz" sources/whoslive-studio-desktop-source.tar.gz --clobber
           gh release upload dev release/latest.yml --clobber
           # The old Dev installer name, so nobody downloads a stale build.
           gh release delete-asset dev WhosLive-Studio-Dev-Setup.exe -y 2>/dev/null || true
