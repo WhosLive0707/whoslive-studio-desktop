@@ -96,20 +96,30 @@ obs-studio-node and OBS Studio are GPL-2.0-or-later and the bundled FFmpeg is GP
 `--enable-gpl --enable-version3`), so the app is licensed under a version both allow. Studio's web code (whoslive.io)
 is a separate program that talks to the app over `whosliveDesktop`; it isn't part of the app and isn't affected.
 
+`scripts/fetch-osn.mjs` removes the OBS plugins Studio never uses (`UNUSED`: VST, NDI, Spout, OpenVR, DeckLink, VLC,
+NVIDIA effects, WebRTC/WHIP, mediasoup, motion transition, CoreAudio AAC) right after the checksum, so we ship, and owe
+notices and source for, only what we use. A plugin Studio starts using comes off that list and gets its entries in
+`LICENSES/components.json` (check what it links: VST, for one, carries BoringSSL under the OpenSSL license, which
+the GPL can't take). It also extracts Chromium's credits page for the engine's CEF build from its `resources.pak` to
+`CHROMIUM-CREDITS.html`, which ships next to the engine.
+
 Every build ships, next to the exe:
 - `LICENSE.txt`, and `AGREEMENT.txt`, which the installer shows as its license page (GPL notice, third-party
   software, the WhosLive Terms and Privacy Policy, trademarks);
 - `LICENSES/`: `THIRD-PARTY-NOTICES.txt` (every engine component and bundled npm package with its license text),
   the GPL, LGPL, Apache and MPL texts, and `components.json`. Help > Open-source licenses opens it.
 
-Every release also carries `engine-sources-<version>.tar.gz`, the complete source of the engine's GPL, LGPL and MPL
-components at the exact commits it was built from (`scripts/engine-sources.mjs`), and GitHub's "Source code" archive
-of the app itself.
+Every release also carries `engine-sources-<version>.tar.gz` (`scripts/engine-sources.mjs`, about 350 MB): the
+complete corresponding source of everything in `components.json` marked `source`, at the exact commits shipped:
+obs-studio-node, OBS with its submodules, FFmpeg, x264, every library compiled into them, the obs-deps scripts and
+patches that built them, and the FFmpeg inside CEF and inside Electron. Plus `whoslive-studio-desktop-<version>-source.tar.gz`,
+this build's own source. CI caches the engine bundle per `components.json`.
 
 `LICENSES/components.json` pins all of it to the engine `scripts/fetch-osn.mjs` fetches. When `OSN_VERSION` changes:
 update `components.json` (each component's version, commit and license, from the new obs-studio-node release's
 `LibOBSVersion` and the obs-deps it used), run `node scripts/third-party-licenses.mjs`, and commit the result.
-`release.yml` refuses to publish while `components.json` and `fetch-osn.mjs` disagree or a notice is missing.
+`release.yml` refuses to publish while `components.json` and `fetch-osn.mjs` disagree, a notice is missing, a shipped
+engine binary matches no entry's `files`, or a removed plugin is back.
 
 **Keep the app thin.** Everything in this repo ships under the GPL, so product logic (AI, encoder tuning, compositing,
 anything that sets WhosLive apart) belongs in Studio on whoslive.io or on our servers, not here. The app stays a shell:
