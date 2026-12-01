@@ -35,7 +35,8 @@ module.exports = {
       certificateProfileName: "WhosLiveStudio",
     },
   },
-  nsis: { artifactName: ch.artifact, license: "AGREEMENT.txt" },
+  // "always": a fresh install or reinstall puts the desktop shortcut back, even if it was lost before.
+  nsis: { artifactName: ch.artifact, license: "AGREEMENT.txt", createDesktopShortcut: "always" },
   // The official app can't be run as plain Node or with a debugger (Electron fuses, set before signing). Beta keeps
   // them: diagnosing a creator's PC needs DevTools there.
   ...(key === "prod" ? { electronFuses: { runAsNode: false, enableNodeOptionsEnvironmentVariable: false, enableNodeCliInspectArguments: false } } : {}),
