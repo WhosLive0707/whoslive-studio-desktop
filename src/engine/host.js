@@ -304,7 +304,7 @@ function setScene(scene) {
     if (syncLayers(vCol(), st.vplan.layers)) changed = true;
     if (syncPrograms()) changed = true;
   }
-  return { changed: changed || canvasChanged };
+  return { changed: changed || canvasChanged, sizes: Object.fromEntries(st.sizes) };
 }
 
 /** The vertical picture's scene (null: none). Its canvas, the private scene nested on it, and the program copies. */
@@ -472,6 +472,7 @@ function applyTransform(it, force = false) {
   const layer = it.region ? (clipLayer(it.layer, size, it.region) ?? { ...it.layer, sound: null, visible: false }) : it.layer;
   const factor = layer.sound ? (st.factors.get(it.layer.id) ?? 1) : 1;
   const t = itemTransform(layer, size, factor);
+  setSelected(it);
   if (!force && sameTransform(it.last, t)) return;
   const item = it.item;
   item.deferUpdateBegin();
@@ -489,6 +490,18 @@ function applyTransform(it, force = false) {
     item.deferUpdateEnd();
   }
   it.last = t;
+}
+
+/** Studio's selected layer: OBS draws its own selection box and handles around it in the preview (never in the stream). */
+function setSelected(it) {
+  const want = it.layer.selected === true;
+  if (it.selectedNow === want) return;
+  try {
+    it.item.selected = want;
+    it.selectedNow = want;
+  } catch {
+    /* removed meanwhile */
+  }
 }
 
 /**
@@ -542,6 +555,8 @@ function sizeTick() {
       if (w > 0 && h > 0 && (!old || old.width !== w || old.height !== h)) {
         st.sizes.set(id, { width: w, height: h });
         for (const items of allItems()) for (const it of items.values()) if (it.layer.source === id) applyTransform(it);
+        // Studio sizes a new layer to its source's own shape, as OBS does (no black bars).
+        emit("source-size", { id, width: w, height: h });
       }
     } catch {
       /* source gone */
@@ -597,8 +612,30 @@ function setAudio(map) {
       const ms = Math.max(0, Math.min(5000, Math.round(a.syncMs)));
       i.syncOffset = { sec: Math.floor(ms / 1000), nsec: (ms % 1000) * 1_000_000 };
     }
+    if (typeof a.noiseSuppression === "boolean") setNoiseSuppression(id, i, a.noiseSuppression);
   }
   return { ok: true };
+}
+
+/** Studio's mic noise suppression, as OBS's own Noise Suppression filter (RNNoise), so a saved setup sounds the same. */
+const noiseFilters = new Map();
+function setNoiseSuppression(id, input, on) {
+  const f = noiseFilters.get(id);
+  if (f && f.input !== input) noiseFilters.delete(id); // the source was recreated: its old filter went with it
+  const have = noiseFilters.get(id);
+  try {
+    if (on && !have) {
+      const filter = st.osn.FilterFactory.create("noise_suppress_filter_v2", obsName(`${id}-noise`), { method: "rnnoise" });
+      input.addFilter(filter);
+      noiseFilters.set(id, { filter, input });
+    } else if (!on && have) {
+      input.removeFilter(have.filter);
+      have.filter.release();
+      noiseFilters.delete(id);
+    }
+  } catch (e) {
+    log("audio", "error", `noise suppression: ${e?.message ?? e}`);
+  }
 }
 
 /* ---------------- preview ---------------- */
@@ -621,7 +658,8 @@ function preview({ hwnd, rect, show }) {
   if (!st.display) {
     st.display = "wl-preview";
     osn.NodeObs.OBS_content_createDisplay(handleBuffer(hwnd), st.display, OBS.renderMain, false, st.ctx);
-    osn.NodeObs.OBS_content_setShouldDrawUI(st.display, false);
+    // OBS's own editing UI in the preview: the selection box and handles around the selected layer, as in OBS.
+    osn.NodeObs.OBS_content_setShouldDrawUI(st.display, true);
     osn.NodeObs.OBS_content_setPaddingSize(st.display, 0);
     osn.NodeObs.OBS_content_setPaddingColor(st.display, 5, 7, 15);
   }
