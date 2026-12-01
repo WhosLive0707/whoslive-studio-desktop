@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { BrowserSources } from "./browserSources.js";
 import { captureKeyOk, findAgain, rememberPick } from "./captureMemory.js";
-import { CHANNEL } from "./channel.js";
+import { CHANNEL, OFFICIAL } from "./channel.js";
 import { EngineClient, engineAvailable } from "./engine/client.js";
 import { OverlayFeed } from "./engine/overlayFeed.js";
 import { AUTOPLAY_FREE, UA_FALLBACK } from "./names.js";
@@ -24,6 +24,10 @@ app.commandLine.appendSwitch("disable-renderer-backgrounding");
 app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
 app.commandLine.appendSwitch("autoplay-policy", AUTOPLAY_FREE);
 app.setAppUserModelId(CHANNEL.appId);
+// The official app never runs with a debugger attached: started with a remote-debugging switch, it quits.
+if (OFFICIAL && ["remote-debugging-port", "remote-debugging-pipe"].some((s) => app.commandLine.hasSwitch(s))) app.exit(0);
+// And no window of it keeps DevTools open, whichever way they were opened (menu, shortcut, a page's own call).
+if (OFFICIAL) app.on("web-contents-created", (_e, wc) => wc.on("devtools-opened", () => wc.closeDevTools()));
 const settings = { studioUrl: "", bounds: null, maximized: false, localPages: [], capturePicks: {} };
 let override = cleanStudioUrl(process.argv.find((a) => a.startsWith("--studio-url="))?.slice("--studio-url=".length));
 const studioUrl = () => override ?? settings.studioUrl;
@@ -469,8 +473,7 @@ function buildMenu() {
         { role: "zoomOut" },
         { type: "separator" },
         { role: "togglefullscreen" },
-        { type: "separator" },
-        { role: "toggleDevTools", accelerator: "CmdOrCtrl+Shift+I" }
+        ...OFFICIAL ? [] : [{ type: "separator" }, { role: "toggleDevTools", accelerator: "CmdOrCtrl+Shift+I" }]
       ]
     },
     {

@@ -36,6 +36,9 @@ module.exports = {
     },
   },
   nsis: { artifactName: ch.artifact, license: "AGREEMENT.txt" },
+  // The official app can't be run as plain Node or with a debugger (Electron fuses, set before signing). Beta keeps
+  // them: diagnosing a creator's PC needs DevTools there.
+  ...(key === "prod" ? { electronFuses: { runAsNode: false, enableNodeOptionsEnvironmentVariable: false, enableNodeCliInspectArguments: false } } : {}),
   detectUpdateChannel: false,
   publish:
     key === "prod"
