@@ -612,8 +612,30 @@ function setAudio(map) {
       const ms = Math.max(0, Math.min(5000, Math.round(a.syncMs)));
       i.syncOffset = { sec: Math.floor(ms / 1000), nsec: (ms % 1000) * 1_000_000 };
     }
+    if (typeof a.noiseSuppression === "boolean") setNoiseSuppression(id, i, a.noiseSuppression);
   }
   return { ok: true };
+}
+
+/** Studio's mic noise suppression, as OBS's own Noise Suppression filter (RNNoise), so a saved setup sounds the same. */
+const noiseFilters = new Map();
+function setNoiseSuppression(id, input, on) {
+  const f = noiseFilters.get(id);
+  if (f && f.input !== input) noiseFilters.delete(id); // the source was recreated: its old filter went with it
+  const have = noiseFilters.get(id);
+  try {
+    if (on && !have) {
+      const filter = st.osn.FilterFactory.create("noise_suppress_filter_v2", obsName(`${id}-noise`), { method: "rnnoise" });
+      input.addFilter(filter);
+      noiseFilters.set(id, { filter, input });
+    } else if (!on && have) {
+      input.removeFilter(have.filter);
+      have.filter.release();
+      noiseFilters.delete(id);
+    }
+  } catch (e) {
+    log("audio", "error", `noise suppression: ${e?.message ?? e}`);
+  }
 }
 
 /* ---------------- preview ---------------- */
