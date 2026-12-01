@@ -1,0 +1,495 @@
+{
+  "about": "Every third-party component inside OBS's engine (vendor/obs-studio-node, fetched by scripts/fetch-osn.mjs). scripts/third-party-licenses.mjs turns this into LICENSES/THIRD-PARTY-NOTICES.txt and LICENSES/third-party/*; scripts/engine-sources.mjs packs the source of every copyleft entry (copyleft: true) into the engine-sources tarball attached to each release. Update it whenever OSN_VERSION changes: release.yml refuses to publish when engine.version or engine.sha256 here differ from scripts/fetch-osn.mjs.",
+  "engine": {
+    "version": "0.27.33",
+    "sha256": "36b3251335f9bdda57f3fba372394c1f42d92a083a16bab3cad1c0aaa24d74f5",
+    "download": "https://s3-us-west-2.amazonaws.com/obsstudionodes3.streamlabs.com/osn-0.27.33-release-win64.tar.gz",
+    "builtFrom": "streamlabs/obs-studio-node 0.27.33 (libobs 32.1.1sl24, LibOBSVersion in its .github/workflows/main.yml); FFmpeg 7.1.5 and x264 r3106 from streamlabs/obs-deps 2025-08-23sl3/sl4, which pin identical FFmpeg and x264 commits. libavcodec in the bundle reports 61.19.101 (FFmpeg 7.1) and obs.dll reports 32.1.1sl24."
+  },
+  "components": [
+    {
+      "id": "obs-studio-node",
+      "name": "obs-studio-node",
+      "version": "0.27.33",
+      "license": "GPL-2.0-or-later",
+      "copyleft": true,
+      "usedIn": "obs_studio_client.node, obs64.exe (the engine's client and server)",
+      "git": "https://github.com/streamlabs/obs-studio-node.git",
+      "ref": "80d1bcbcaf4e2f1cb362207df3e70ef8e5f6f30a",
+      "recursive": true,
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/streamlabs/obs-studio-node/80d1bcbcaf4e2f1cb362207df3e70ef8e5f6f30a/LICENSE"
+      ]
+    },
+    {
+      "id": "obs-studio",
+      "name": "OBS Studio (libobs and plugins, Streamlabs build 32.1.1sl24)",
+      "version": "32.1.1sl24",
+      "license": "GPL-2.0-or-later",
+      "copyleft": true,
+      "usedIn": "obs.dll, libobs-*.dll, obs-plugins/* (obs-browser, obs-ndi, obs-openvr, motion-effect, mediasoup-connector, win-spout and the in-tree plugins), w32-pthreads.dll",
+      "git": "https://github.com/streamlabs/obs-studio.git",
+      "ref": "401690816f2583341fd62bf48da140755d2ad0aa",
+      "recursive": true,
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/streamlabs/obs-studio/401690816f2583341fd62bf48da140755d2ad0aa/COPYING"
+      ]
+    },
+    {
+      "id": "w32-pthreads",
+      "name": "pthreads-win32 (w32-pthreads)",
+      "version": "in OBS 32.1.1sl24",
+      "license": "LGPL-2.1-or-later",
+      "copyleft": true,
+      "usedIn": "w32-pthreads.dll",
+      "sourceNote": "Inside the obs-studio source (deps/w32-pthreads).",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/streamlabs/obs-studio/401690816f2583341fd62bf48da140755d2ad0aa/deps/w32-pthreads/COPYING",
+        "https://raw.githubusercontent.com/streamlabs/obs-studio/401690816f2583341fd62bf48da140755d2ad0aa/deps/w32-pthreads/COPYING.LIB"
+      ]
+    },
+    {
+      "id": "libdshowcapture",
+      "name": "libdshowcapture",
+      "version": "fb80616",
+      "license": "LGPL-2.1-or-later",
+      "copyleft": true,
+      "usedIn": "win-dshow plugin (webcams and capture cards)",
+      "sourceNote": "Inside the obs-studio source (deps/libdshowcapture/src submodule).",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/streamlabs/libdshowcapture/fb80616cc913b61afb36bb3d831df22a3ee06c63/COPYING"
+      ]
+    },
+    {
+      "id": "obs-deps",
+      "name": "obs-deps build scripts (Streamlabs)",
+      "version": "2025-08-23sl4",
+      "license": "MIT",
+      "copyleft": true,
+      "usedIn": "Scripts that built FFmpeg, x264 and the libraries below; shipped with the source so the build can be reproduced",
+      "git": "https://github.com/streamlabs/obs-deps.git",
+      "ref": "3e046de6da473e122c7603db99f39c848a05998c",
+      "recursive": false,
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/streamlabs/obs-deps/3e046de6da473e122c7603db99f39c848a05998c/LICENSE"
+      ]
+    },
+    {
+      "id": "ffmpeg",
+      "name": "FFmpeg",
+      "version": "7.1.5",
+      "license": "GPL-3.0-or-later (built with --enable-gpl --enable-version3)",
+      "copyleft": true,
+      "usedIn": "avcodec-61.dll, avformat-61.dll, avutil-59.dll, avfilter-10.dll, avdevice-61.dll, swscale-8.dll, swresample-5.dll, ffmpeg.exe, ffprobe.exe",
+      "git": "https://github.com/FFmpeg/FFmpeg.git",
+      "ref": "3a0867c2bfda4a4d4309ca1a8cbdc6175e67f587",
+      "recursive": false,
+      "patchesNote": "obs-deps applies the patches in deps.ffmpeg/patches/FFmpeg (included with obs-deps).",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/FFmpeg/FFmpeg/3a0867c2bfda4a4d4309ca1a8cbdc6175e67f587/LICENSE.md",
+        "https://raw.githubusercontent.com/FFmpeg/FFmpeg/3a0867c2bfda4a4d4309ca1a8cbdc6175e67f587/COPYING.GPLv3"
+      ]
+    },
+    {
+      "id": "x264",
+      "name": "x264",
+      "version": "r3106",
+      "license": "GPL-2.0-or-later",
+      "copyleft": true,
+      "usedIn": "libx264-164.dll",
+      "git": "https://github.com/mirror/x264.git",
+      "ref": "eaa68fad9e5d201d42fde51665f2d137ae96baf0",
+      "recursive": false,
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/mirror/x264/eaa68fad9e5d201d42fde51665f2d137ae96baf0/COPYING"
+      ]
+    },
+    {
+      "id": "lame",
+      "name": "LAME",
+      "version": "3.100",
+      "license": "LGPL-2.0-or-later",
+      "copyleft": true,
+      "usedIn": "MP3 encoding inside FFmpeg",
+      "archive": "https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz",
+      "licenseFromArchive": "lame-3.100/COPYING"
+    },
+    {
+      "id": "srt",
+      "name": "SRT",
+      "version": "1.5.2",
+      "license": "MPL-2.0",
+      "copyleft": true,
+      "usedIn": "srt.dll",
+      "archive": "https://github.com/Haivision/srt/archive/refs/tags/v1.5.2.tar.gz",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/Haivision/srt/v1.5.2/LICENSE"
+      ]
+    },
+    {
+      "id": "libdatachannel",
+      "name": "libdatachannel",
+      "version": "0.21.0",
+      "license": "MPL-2.0",
+      "copyleft": true,
+      "usedIn": "datachannel.dll (obs-webrtc)",
+      "git": "https://github.com/paullouisageneau/libdatachannel.git",
+      "ref": "9d5c46b8f506943727104d766e5dad0693c5a223",
+      "recursive": true,
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/paullouisageneau/libdatachannel/9d5c46b8f506943727104d766e5dad0693c5a223/LICENSE"
+      ]
+    },
+    {
+      "id": "zlib",
+      "name": "zlib",
+      "version": "1.3.1",
+      "license": "Zlib",
+      "usedIn": "zlib.dll",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/madler/zlib/51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf/LICENSE"
+      ]
+    },
+    {
+      "id": "libpng",
+      "name": "libpng",
+      "version": "1.6.47",
+      "license": "libpng-2.0",
+      "usedIn": "PNG support inside FFmpeg",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/pnggroup/libpng/v1.6.47/LICENSE"
+      ]
+    },
+    {
+      "id": "opus",
+      "name": "Opus",
+      "version": "1.5.2",
+      "license": "BSD-3-Clause",
+      "usedIn": "Opus audio inside FFmpeg",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/xiph/opus/ddbe48383984d56acd9e1ab6a090c54ca6b735a6/COPYING"
+      ]
+    },
+    {
+      "id": "libogg",
+      "name": "libogg",
+      "version": "1.3.5",
+      "license": "BSD-3-Clause",
+      "usedIn": "Ogg inside FFmpeg",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/xiph/ogg/fa80aae9d50096160f2b56ada35527d7aee3f746/COPYING"
+      ]
+    },
+    {
+      "id": "libvorbis",
+      "name": "libvorbis",
+      "version": "1.3.7",
+      "license": "BSD-3-Clause",
+      "usedIn": "Vorbis audio inside FFmpeg",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/xiph/vorbis/v1.3.7/COPYING"
+      ]
+    },
+    {
+      "id": "libtheora",
+      "name": "libtheora",
+      "version": "1.1.1",
+      "license": "BSD-3-Clause",
+      "usedIn": "Theora video inside FFmpeg",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/xiph/theora/v1.1.1/COPYING"
+      ]
+    },
+    {
+      "id": "libvpx",
+      "name": "libvpx",
+      "version": "1.14.1",
+      "license": "BSD-3-Clause (with PATENTS grant)",
+      "usedIn": "VP8/VP9 inside FFmpeg",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/webmproject/libvpx/v1.14.1/LICENSE",
+        "https://raw.githubusercontent.com/webmproject/libvpx/v1.14.1/PATENTS"
+      ]
+    },
+    {
+      "id": "aom",
+      "name": "libaom (AV1)",
+      "version": "3.12.0",
+      "license": "BSD-2-Clause (with AOM patent license)",
+      "usedIn": "AV1 inside FFmpeg",
+      "licenseUrls": [
+        "https://aomedia.googlesource.com/aom/+/3b624af45b86646a20b11a9ff803aeae588cdee6/LICENSE?format=TEXT",
+        "https://aomedia.googlesource.com/aom/+/3b624af45b86646a20b11a9ff803aeae588cdee6/PATENTS?format=TEXT"
+      ]
+    },
+    {
+      "id": "svt-av1",
+      "name": "SVT-AV1",
+      "version": "2.3.0",
+      "license": "BSD-3-Clause-Clear (with AOM patent license)",
+      "usedIn": "AV1 inside FFmpeg",
+      "licenseUrls": [
+        "https://gitlab.com/AOMediaCodec/SVT-AV1/-/raw/6e69def4ec283fe0b71195671245c3b768bebdef/LICENSE.md",
+        "https://gitlab.com/AOMediaCodec/SVT-AV1/-/raw/6e69def4ec283fe0b71195671245c3b768bebdef/PATENTS.md"
+      ]
+    },
+    {
+      "id": "librist",
+      "name": "librist",
+      "version": "0.2.7",
+      "license": "BSD-2-Clause",
+      "usedIn": "librist.dll",
+      "licenseUrls": [
+        "https://code.videolan.org/rist/librist/-/raw/809390b3b75a259a704079d0fb4d8f1b5f7fa956/COPYING"
+      ]
+    },
+    {
+      "id": "mbedtls",
+      "name": "Mbed TLS",
+      "version": "3.6.4",
+      "license": "Apache-2.0 (dual-licensed Apache-2.0 OR GPL-2.0-or-later; used under Apache-2.0)",
+      "usedIn": "TLS for RTMPS (obs-outputs)",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/Mbed-TLS/mbedtls/c765c831e5c2a0971410692f92f7a81d6ec65ec2/LICENSE"
+      ]
+    },
+    {
+      "id": "nv-codec-headers",
+      "name": "nv-codec-headers",
+      "version": "12.2.72.0",
+      "license": "MIT",
+      "usedIn": "NVENC support (headers)",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/FFmpeg/nv-codec-headers/c69278340ab1d5559c7d7bf0edf615dc33ddbba7/include/ffnvcodec/nvEncodeAPI.h"
+      ],
+      "maxLines": 26
+    },
+    {
+      "id": "amf",
+      "name": "AMD AMF SDK headers",
+      "version": "1.4.36",
+      "license": "MIT",
+      "usedIn": "AMD encoder support (headers)",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/AMF/16f7d73e0b45c473e903e46981ed0b91efc4c091/LICENSE.txt"
+      ]
+    },
+    {
+      "id": "freetype",
+      "name": "FreeType",
+      "version": "2.13.3",
+      "license": "FTL (dual-licensed FTL OR GPL-2.0-or-later; used under FTL)",
+      "usedIn": "text-freetype2 plugin",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/freetype/freetype/VER-2-13-3/LICENSE.TXT",
+        "https://raw.githubusercontent.com/freetype/freetype/VER-2-13-3/docs/FTL.TXT"
+      ]
+    },
+    {
+      "id": "curl",
+      "name": "curl",
+      "version": "8.12.1",
+      "license": "curl",
+      "usedIn": "libcurl.dll",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/curl/curl/curl-8_12_1/COPYING"
+      ]
+    },
+    {
+      "id": "jansson",
+      "name": "Jansson",
+      "version": "2.14.1",
+      "license": "MIT",
+      "usedIn": "libobs (settings and JSON)",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/akheron/jansson/v2.14.1/LICENSE"
+      ]
+    },
+    {
+      "id": "rnnoise",
+      "name": "RNNoise",
+      "version": "2020-07-28",
+      "license": "BSD-3-Clause",
+      "usedIn": "Noise Suppression filter (obs-filters)",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/xiph/rnnoise/2938bcf94a2fe3f850df542f5de3996905059c97/COPYING"
+      ]
+    },
+    {
+      "id": "speexdsp",
+      "name": "SpeexDSP",
+      "version": "1.2.1",
+      "license": "BSD-3-Clause",
+      "usedIn": "Noise Suppression filter (obs-filters)",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/xiph/speexdsp/SpeexDSP-1.2.1/COPYING"
+      ]
+    },
+    {
+      "id": "detours",
+      "name": "Microsoft Detours",
+      "version": "4.0.1",
+      "license": "MIT",
+      "usedIn": "Game capture hook (win-capture)",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/microsoft/Detours/v4.0.1/LICENSE.md"
+      ]
+    },
+    {
+      "id": "zstd",
+      "name": "Zstandard",
+      "version": "1.5.7",
+      "license": "BSD-3-Clause",
+      "usedIn": "libobs",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/facebook/zstd/v1.5.7/LICENSE"
+      ]
+    },
+    {
+      "id": "libvpl",
+      "name": "Intel VPL",
+      "version": "2.14.0",
+      "license": "MIT",
+      "usedIn": "Intel Quick Sync encoder (obs-qsv11)",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/intel/libvpl/v2.14.0/LICENSE"
+      ]
+    },
+    {
+      "id": "wil",
+      "name": "Windows Implementation Libraries",
+      "version": "1.0.240803.1",
+      "license": "MIT",
+      "usedIn": "Windows helpers (headers)",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/microsoft/wil/v1.0.240803.1/LICENSE"
+      ]
+    },
+    {
+      "id": "simde",
+      "name": "SIMDe",
+      "version": "0.8.2",
+      "license": "MIT",
+      "usedIn": "libobs (headers)",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/simd-everywhere/simde/v0.8.2/COPYING"
+      ]
+    },
+    {
+      "id": "uthash",
+      "name": "uthash",
+      "version": "2.3.0",
+      "license": "BSD-1-Clause",
+      "usedIn": "libobs (headers)",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/troydhanson/uthash/v2.3.0/LICENSE"
+      ]
+    },
+    {
+      "id": "nlohmann-json",
+      "name": "JSON for Modern C++",
+      "version": "3.11.3",
+      "license": "MIT",
+      "usedIn": "obs-studio-node and plugins (headers)",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/nlohmann/json/v3.11.3/LICENSE.MIT"
+      ]
+    },
+    {
+      "id": "vulkan-loader",
+      "name": "Vulkan Loader",
+      "version": "1.3.216",
+      "license": "Apache-2.0",
+      "usedIn": "obs-plugins/64bit/vulkan-1.dll",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/KhronosGroup/Vulkan-Loader/v1.3.216/LICENSE.txt"
+      ]
+    },
+    {
+      "id": "cef",
+      "name": "Chromium Embedded Framework (with Chromium 128.0.6613.138)",
+      "version": "128 (branch 6613)",
+      "license": "BSD-3-Clause, plus Chromium's third-party licenses",
+      "usedIn": "obs-browser (browser sources): libcef.dll, chrome_elf.dll, obs-browser-page.exe, *.pak",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/chromiumembedded/cef/6613/LICENSE.txt"
+      ],
+      "todo": "Chromium's own third-party credits (about:credits for 128.0.6613.138) are not yet included; CEF's binary distribution for that version carries them."
+    },
+    {
+      "id": "angle",
+      "name": "ANGLE",
+      "version": "with Chromium 128",
+      "license": "BSD-3-Clause",
+      "usedIn": "obs-plugins/64bit/libEGL.dll, libGLESv2.dll",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/google/angle/main/LICENSE"
+      ]
+    },
+    {
+      "id": "swiftshader",
+      "name": "SwiftShader",
+      "version": "with Chromium 128",
+      "license": "Apache-2.0",
+      "usedIn": "obs-plugins/64bit/vk_swiftshader.dll",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/google/swiftshader/master/LICENSE.txt"
+      ]
+    },
+    {
+      "id": "crashpad",
+      "name": "Crashpad",
+      "version": "in obs-studio-node 0.27.33",
+      "license": "Apache-2.0",
+      "usedIn": "crashpad_handler.exe, crashpad_database_util.exe, crashpad_http_upload.exe",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/chromium/crashpad/main/LICENSE"
+      ]
+    },
+    {
+      "id": "spout",
+      "name": "Spout",
+      "version": "in obs-spout2-plugin c49f9d8",
+      "license": "BSD-2-Clause",
+      "usedIn": "obs-plugins/64bit/Spout*.dll",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/leadedge/Spout2/master/LICENSE"
+      ]
+    },
+    {
+      "id": "openvr",
+      "name": "OpenVR SDK",
+      "version": "in OBS-OpenVR-Input-Plugin 830a9f0",
+      "license": "BSD-3-Clause",
+      "usedIn": "openvr_api.dll",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/ValveSoftware/openvr/master/LICENSE"
+      ]
+    },
+    {
+      "id": "dxc",
+      "name": "DirectX Shader Compiler",
+      "version": "bundled",
+      "license": "NCSA (dxcompiler.dll); dxil.dll under Microsoft's redistribution terms",
+      "usedIn": "obs-plugins/64bit/dxcompiler.dll, dxil.dll",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/microsoft/DirectXShaderCompiler/main/LICENSE.TXT"
+      ],
+      "todo": "dxil.dll and d3dcompiler_47.dll are Microsoft redistributables; confirm the redistribution terms that apply."
+    },
+    {
+      "id": "d3dcompiler",
+      "name": "D3DCompiler (d3dcompiler_47.dll)",
+      "version": "bundled",
+      "license": "Microsoft Windows SDK redistributable",
+      "usedIn": "obs-plugins/64bit/d3dcompiler_47.dll",
+      "licenseUrls": [],
+      "todo": "Confirm the Windows SDK redistribution terms for d3dcompiler_47.dll."
+    }
+  ],
+  "notBundled": [
+    "NDI runtime: obs-ndi needs the NDI runtime installed separately; it is not shipped. NDI is a registered trademark of Vizrt NDI AB.",
+    "NVIDIA Maxine / Broadcast SDK: nv-filters loads NVIDIA's runtime when the user has installed it; it is not shipped.",
+    "VLC: the vlc-video plugin uses a VLC the user has installed; libVLC is not shipped."
+  ]
+}

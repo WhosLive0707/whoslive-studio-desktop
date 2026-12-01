@@ -401,6 +401,11 @@ const hostOf = (url) => {
     return url;
   }
 };
+/** Where LICENSE.txt and LICENSES/ are: next to the exe once installed, the repo when run with `npm start`. */
+function installDir() {
+  return app.isPackaged ? path.dirname(process.execPath) : app.getAppPath();
+}
+
 function buildMenu() {
   const current = studioUrl();
   const actions = menuActions();
@@ -443,7 +448,10 @@ function buildMenu() {
       submenu: [
         { label: `${CHANNEL.productName} ${app.getVersion()}`, enabled: false },
         ...updates ? [{ label: updates.menuLabel(), click: () => updates?.menuClick() }] : [],
-        { label: "whoslive.io", click: () => void shell.openExternal("https://whoslive.io/") }
+        { label: "whoslive.io", click: () => void shell.openExternal("https://whoslive.io/") },
+        { type: "separator" },
+        { label: "Open-source licenses", click: () => void shell.openPath(path.join(installDir(), "LICENSES", "THIRD-PARTY-NOTICES.txt")) },
+        { label: "Source code", click: () => void shell.openExternal("https://github.com/WhosLive0707/whoslive-studio-desktop/releases") }
       ]
     }
   ];

@@ -91,10 +91,30 @@ loads as an OBS browser source. That is how StreamElements and Streamlabs overla
 
 ## License
 
-obs-studio-node and libobs are GPL-2.0. An app that ships them must be GPL-2.0 too, with its source available (this
-repo is public). Studio's web code isn't part of the app and isn't affected. **Before any release with the engine**,
-legal review must sign off, and this repo needs a GPL-2.0 `LICENSE` and third-party notices. Until then the engine
-only builds on `feature/native-engine*` branches as an unpublished test artifact. `release.yml` doesn't package it.
+WhosLive Studio is GPL-3.0-or-later (`LICENSE`), the same model as Streamlabs Desktop, which ships the same engine.
+obs-studio-node and OBS Studio are GPL-2.0-or-later and the bundled FFmpeg is GPL-3.0-or-later (built with
+`--enable-gpl --enable-version3`), so the app is licensed under a version both allow. Studio's web code (whoslive.io)
+is a separate program that talks to the app over `whosliveDesktop`; it isn't part of the app and isn't affected.
+
+Every build ships, next to the exe:
+- `LICENSE.txt`, and `AGREEMENT.txt`, which the installer shows as its license page (GPL notice, third-party
+  software, the WhosLive Terms and Privacy Policy, trademarks);
+- `LICENSES/`: `THIRD-PARTY-NOTICES.txt` (every engine component and bundled npm package with its license text),
+  the GPL, LGPL, Apache and MPL texts, and `components.json`. Help > Open-source licenses opens it.
+
+Every release also carries `engine-sources-<version>.tar.gz`, the complete source of the engine's GPL, LGPL and MPL
+components at the exact commits it was built from (`scripts/engine-sources.mjs`), and GitHub's "Source code" archive
+of the app itself.
+
+`LICENSES/components.json` pins all of it to the engine `scripts/fetch-osn.mjs` fetches. When `OSN_VERSION` changes:
+update `components.json` (each component's version, commit and license, from the new obs-studio-node release's
+`LibOBSVersion` and the obs-deps it used), run `node scripts/third-party-licenses.mjs`, and commit the result.
+`release.yml` refuses to publish while `components.json` and `fetch-osn.mjs` disagree or a notice is missing.
+
+**Keep the app thin.** Everything in this repo ships under the GPL, so product logic (AI, encoder tuning, compositing,
+anything that sets WhosLive apart) belongs in Studio on whoslive.io or on our servers, not here. The app stays a shell:
+the window, the bridge, capture plumbing and the engine host. Never copy OBS (or any GPL) source into whoslive.io's
+code; use OBS only through the engine, as a separate program.
 
 ## Testing
 

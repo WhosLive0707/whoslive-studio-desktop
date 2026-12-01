@@ -1,0 +1,35 @@
+WhosLive Studio
+Copyright (C) 2026 WhosLive, Inc.
+
+1. License of this app
+
+WhosLive Studio is free software: you can redistribute it and/or modify it under the terms of the GNU General
+Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option)
+any later version.
+
+WhosLive Studio is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied
+warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+The full license is in LICENSE.txt in the folder WhosLive Studio is installed in, and at
+https://www.gnu.org/licenses/gpl-3.0.html.
+
+Source code: every release at https://github.com/WhosLive0707/whoslive-studio-desktop/releases includes the source
+of WhosLive Studio for that build and the complete source of OBS's engine, FFmpeg and the other GPL, LGPL and MPL
+components it ships.
+
+2. Third-party software
+
+WhosLive Studio includes OBS's engine (obs-studio-node and OBS Studio, built by Streamlabs), FFmpeg, x264, Chromium
+and other components, each under its own license (GPL, LGPL, MPL, Apache, BSD, MIT and others). Their notices and
+license texts are in the LICENSES folder next to the app; in the app, choose Help, then Open-source licenses.
+
+3. The WhosLive service
+
+WhosLive Studio opens Studio on whoslive.io. Your use of WhosLive and your account is governed by the WhosLive Terms
+of Service (https://whoslive.io/terms) and Privacy Policy (https://whoslive.io/privacy). Nothing in those terms limits
+the rights the GNU General Public License or the licenses of the components above give you over this software.
+
+4. Trademarks
+
+The WhosLive name and logo are trademarks of WhosLive, Inc. and are not licensed under the GPL. OBS and OBS Studio are
+trademarks of Wizards of OBS LLC; WhosLive Studio is not affiliated with or endorsed by the OBS Project. NDI is a
+registered trademark of Vizrt NDI AB.
