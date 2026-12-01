@@ -82,7 +82,8 @@ async function fromArchive(url, member) {
     const file = path.join(tmp, path.basename(new URL(url).pathname));
     await writeFile(file, await fetchBuffer(url, 300_000));
     if (file.endsWith(".zip")) return execFileSync("unzip", ["-p", file, member]).toString("utf8");
-    execFileSync("tar", ["-xzf", file, "-C", tmp, member]);
+    // Relative to its folder: Git for Windows' GNU tar reads "C:\..." in -f as a remote host "C".
+    execFileSync("tar", ["-xzf", path.basename(file), member], { cwd: tmp });
     return await readFile(path.join(tmp, member), "utf8");
   } finally {
     await rm(tmp, { recursive: true, force: true });
