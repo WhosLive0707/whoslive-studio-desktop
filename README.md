@@ -45,3 +45,13 @@ WL_CHANNEL=prod npm run dist       # Windows installer into release/
 - `develop`: builds `<version>-dev.<run>` and replaces the files on the `dev` pre-release, which is the dev app's download link and update feed.
 
 Prod keeps the appId `io.whoslive.studio` that 0.1.1 shipped with: change it and updates install a second copy instead of replacing the first.
+
+Every release attaches `engine-sources-<version>.tar.gz` and ships `LICENSE.txt`, `AGREEMENT.txt` and `LICENSES/`
+next to the app. The build fails when they are missing or describe a different engine: see "License" in
+`docs/native-engine.md`.
+
+## License
+
+GPL-3.0-or-later (`LICENSE`); the bundled third-party components keep their own licenses (`LICENSES/`). The WhosLive
+name and logo are trademarks of WhosLive, Inc. and are not licensed under the GPL. Keep this app thin: product logic
+belongs in Studio on whoslive.io, because everything here ships under the GPL.

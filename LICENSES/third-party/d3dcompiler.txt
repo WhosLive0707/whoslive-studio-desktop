@@ -1,0 +1,1 @@
+No license text is published for D3DCompiler (d3dcompiler_47.dll). Confirm the Windows SDK redistribution terms (Redist.txt) cover shipping d3dcompiler_47.dll.

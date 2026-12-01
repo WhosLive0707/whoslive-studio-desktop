@@ -401,6 +401,41 @@ const hostOf = (url) => {
     return url;
   }
 };
+/** The GPL's "Appropriate Legal Notices": copyright, no warranty, the license and where to read it and get the source. */
+async function showAbout() {
+  const { response } = await dialog.showMessageBox(win && !win.isDestroyed() ? win : undefined, {
+    type: "info",
+    title: `About ${CHANNEL.productName}`,
+    message: `${CHANNEL.productName} ${app.getVersion()}`,
+    detail: [
+      `Copyright (C) 2026 WhosLive, Inc.`,
+      "",
+      "This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.",
+      "",
+      "This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.",
+      "",
+      "It includes OBS's engine, FFmpeg and other components under their own licenses. The WhosLive name and logo are trademarks of WhosLive, Inc.",
+    ].join("\n"),
+    buttons: ["OK", "License", "Third-party licenses", "Source code"],
+    defaultId: 0,
+    cancelId: 0,
+  });
+  if (response === 1) void shell.openPath(path.join(installDir(), app.isPackaged ? "LICENSE.txt" : "LICENSE"));
+  if (response === 2) void shell.openPath(path.join(installDir(), "LICENSES", "THIRD-PARTY-NOTICES.txt"));
+  if (response === 3) void shell.openExternal(sourceUrl());
+}
+
+/** This build's release, which carries its source: v<version> for the official app, the fixed "dev" release for Beta. */
+function sourceUrl() {
+  const v = app.getVersion();
+  return `https://github.com/WhosLive0707/whoslive-studio-desktop/releases/tag/${v.includes("-dev.") ? "dev" : `v${v}`}`;
+}
+
+/** Where LICENSE.txt and LICENSES/ are: next to the exe once installed, the repo when run with `npm start`. */
+function installDir() {
+  return app.isPackaged ? path.dirname(process.execPath) : app.getAppPath();
+}
+
 function buildMenu() {
   const current = studioUrl();
   const actions = menuActions();
@@ -442,8 +477,12 @@ function buildMenu() {
       label: "Help",
       submenu: [
         { label: `${CHANNEL.productName} ${app.getVersion()}`, enabled: false },
+        { label: `About ${CHANNEL.productName}`, click: () => void showAbout() },
         ...updates ? [{ label: updates.menuLabel(), click: () => updates?.menuClick() }] : [],
-        { label: "whoslive.io", click: () => void shell.openExternal("https://whoslive.io/") }
+        { label: "whoslive.io", click: () => void shell.openExternal("https://whoslive.io/") },
+        { type: "separator" },
+        { label: "Open-source licenses", click: () => void shell.openPath(path.join(installDir(), "LICENSES", "THIRD-PARTY-NOTICES.txt")) },
+        { label: "Source code", click: () => void shell.openExternal(sourceUrl()) }
       ]
     }
   ];
