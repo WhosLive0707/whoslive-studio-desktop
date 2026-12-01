@@ -88,6 +88,9 @@ function init({ dir, appData, version }) {
   }
   st.osn = osn;
   osn.NodeObs.RegisterVolmeterCallback(onLevels);
+  // obs-studio-node only polls the meters from the worker that RegisterSourceCallback starts: without it no levels ever
+  // arrive (every meter in Studio stays empty and Scale to sound never moves).
+  osn.NodeObs.RegisterSourceCallback(() => undefined);
   st.ctx = osn.VideoFactory.create();
   setCanvas({ width: 1920, height: 1080, fps: 60 });
   st.scene = osn.SceneFactory.create("wl-program");
@@ -130,6 +133,7 @@ function shutdown() {
     st.transition?.release();
     st.scene?.release();
     st.ctx?.destroy();
+    osn.NodeObs.RemoveSourceCallback();
     osn.NodeObs.RemoveVolmeterCallback();
     osn.NodeObs.InitShutdownSequence();
     osn.IPC.disconnect();
