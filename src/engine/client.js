@@ -146,14 +146,19 @@ export class EngineClient {
     };
   }
 
-  stop() {
+  /** Asks the engine to shut down (killed after `killAfterMs`); resolves once it has exited. */
+  stop(killAfterMs = 8000) {
     const proc = this.proc;
-    if (!proc) return;
-    this.initDone = null;
-    this.stopping = true;
-    const t = setTimeout(() => proc.kill(), 8000);
+    if (!proc) return Promise.resolve();
+    const exited = new Promise((res) => proc.once("exit", () => res()));
+    const t = setTimeout(() => proc.kill(), killAfterMs);
     proc.once("exit", () => clearTimeout(t));
-    const id = ++this.seq;
-    proc.postMessage({ id, type: "shutdown", args: {} });
+    if (!this.stopping) {
+      this.initDone = null;
+      this.stopping = true;
+      const id = ++this.seq;
+      proc.postMessage({ id, type: "shutdown", args: {} });
+    }
+    return exited;
   }
 }
