@@ -304,7 +304,7 @@ function setScene(scene) {
     if (syncLayers(vCol(), st.vplan.layers)) changed = true;
     if (syncPrograms()) changed = true;
   }
-  return { changed: changed || canvasChanged };
+  return { changed: changed || canvasChanged, sizes: Object.fromEntries(st.sizes) };
 }
 
 /** The vertical picture's scene (null: none). Its canvas, the private scene nested on it, and the program copies. */
@@ -555,6 +555,8 @@ function sizeTick() {
       if (w > 0 && h > 0 && (!old || old.width !== w || old.height !== h)) {
         st.sizes.set(id, { width: w, height: h });
         for (const items of allItems()) for (const it of items.values()) if (it.layer.source === id) applyTransform(it);
+        // Studio sizes a new layer to its source's own shape, as OBS does (no black bars).
+        emit("source-size", { id, width: w, height: h });
       }
     } catch {
       /* source gone */
