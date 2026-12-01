@@ -108,8 +108,10 @@ export class AppUpdates {
     if (!closed) this.restarting = false;
   }
   /** From the app's window-all-closed while restarting: install and run the new version. */
-  install() {
+  async install() {
     this.restarting = false;
+    // The installer starts before the app quits, so the engine must be gone first (main.js ENGINE_QUIT_MS).
+    await Promise.resolve(this.env.beforeInstall?.()).catch(() => undefined);
     this.env.updater.quitAndInstall(true, true);
   }
   set(s) {

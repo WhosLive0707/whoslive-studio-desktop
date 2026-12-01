@@ -506,7 +506,8 @@ app.whenReady().then(() => {
       ask: (w, o) => w && !w.isDestroyed() ? dialog.showMessageBox(w, o) : dialog.showMessageBox(o),
       windows: () => BrowserWindow.getAllWindows(),
       main: () => win,
-      changed: () => buildMenu()
+      changed: () => buildMenu(),
+      beforeInstall: engineGone
     });
     updates.start();
   }
@@ -516,9 +517,24 @@ app.whenReady().then(() => {
     if (!win) createWindow();
   });
 });
+/**
+ * OBS's engine runs from the install folder (resources\obs-studio-node\obs64.exe). Quitting without waiting for it left
+ * it running, and an update's installer can't replace files it holds ("cannot be closed", "Failed to uninstall old
+ * application files"). So quitting, and installing an update, wait for it to exit first (killed after 4 s).
+ */
+const ENGINE_QUIT_MS = 4000;
+/** The engine gone, or 2 s past its kill: quitting never hangs on it. */
+const engineGone = () => engine?.proc ? Promise.race([engine.stop(ENGINE_QUIT_MS), new Promise((r) => setTimeout(r, ENGINE_QUIT_MS + 2000))]) : Promise.resolve();
+let engineDown = false;
+app.on("before-quit", (e) => {
+  if (engineDown || !engine?.proc) return;
+  e.preventDefault();
+  engineDown = true;
+  void engineGone().finally(() => app.quit());
+});
 app.on("will-quit", () => {
   globalShortcut.unregisterAll();
-  engine?.stop();
+  void engine?.stop();
   overlayFeed?.stop();
 });
 app.on("window-all-closed", () => {
