@@ -9,6 +9,7 @@ log.push = (e) => {
   return _push(e);
 };
 let nextItem = 1;
+let worker = null;
 let volCb = null;
 
 class Input {
@@ -117,11 +118,23 @@ module.exports = {
   NodeObs: {
     SetWorkingDirectory() {},
     OBS_API_initAPI: () => 0,
+    // Like obs-studio-node: meter data only flows while the worker RegisterSourceCallback starts is running
+    // (callback-manager.cpp). RegisterVolmeterCallback alone delivers nothing.
     RegisterVolmeterCallback(cb) {
       volCb = cb;
-      setInterval(() => volCb?.([{ sourceName: "wl-mic", magnitude: [-50, -52], peak: [-40, -41], inputPeak: [-40, -41] }]), 20).unref();
     },
-    RemoveVolmeterCallback() {},
+    RemoveVolmeterCallback() {
+      volCb = null;
+    },
+    RegisterSourceCallback() {
+      log.push(["source-callback"]);
+      worker ??= setInterval(() => volCb?.([{ sourceName: "wl-mic", magnitude: [-50, -52], peak: [-40, -41], inputPeak: [-40, -41] }]), 20);
+      worker.unref?.();
+    },
+    RemoveSourceCallback() {
+      clearInterval(worker);
+      worker = null;
+    },
     InitShutdownSequence() {},
     OBS_settings_getVideoDevices: () => [{ id: "Cam Link 4K:\\\\?\\usb#1", description: "Cam Link 4K" }],
     OBS_settings_getInputAudioDevices: () => [{ id: "default", description: "Default" }, { id: "{0.0.1}.{mic}", description: "Shure MV7" }],

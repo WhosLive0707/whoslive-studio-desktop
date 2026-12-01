@@ -102,18 +102,18 @@ test("Studio drives OBS: scene, devices, mixer, preview, then a stream that reac
   assert.equal(dev.monitors[0].id, "monitor_capture:monitor_id:1");
   assert.ok(dev.encoders.some((e) => e.id === "obs_nvenc_h264_tex" && e.hardware));
 
-  assert.deepEqual(await h.call("setScene", scene()), { changed: true });
+  assert.deepEqual(await h.call("setScene", scene()), { changed: true, sizes: {} });
   let log = h.osnLog();
   const made = (l) => l.filter((e) => e[0] === "input" && !e[2].startsWith("wl-enum-"));
   assert.deepEqual(made(log).map((e) => e[1]), ["game_capture", "dshow_input", "wasapi_input_capture", "wasapi_input_capture"]);
   assert.ok(log.filter((e) => e[0] === "release" && e[1].startsWith("wl-enum-")).length >= 4); // device listing cleans up
   // Moving the camera only moves it: no source is created again.
-  assert.deepEqual(await h.call("setScene", scene(1400)), { changed: true });
+  assert.deepEqual((await h.call("setScene", scene(1400))).changed, true);
   log = h.osnLog();
   assert.equal(made(log).length, 4);
   const camMoves = log.filter((e) => e[0] === "transform" && e[1] === "wl-cam" && e[2].scale.x === -1);
   assert.equal(camMoves.at(-1)[2].position.x, 1400);
-  assert.deepEqual(await h.call("setScene", scene(1400)), { changed: false });
+  assert.deepEqual((await h.call("setScene", scene(1400))).changed, false);
 
   // Scale to sound runs natively from the mic's level (-50 dB here): between 79% and 100% of the height, bottom fixed.
   // The avatar box is 300x400 and the camera 1280x720, so the fitted picture is 300 wide and 168.75 high.
