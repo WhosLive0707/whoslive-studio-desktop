@@ -25,8 +25,9 @@ license texts are in the LICENSES folder next to the app; in the app, choose Hel
 3. The WhosLive service
 
 WhosLive Studio opens Studio on whoslive.io. Your use of WhosLive and your account is governed by the WhosLive Terms
-of Service (https://whoslive.io/terms) and Privacy Policy (https://whoslive.io/privacy). Nothing in those terms limits
-the rights the GNU General Public License or the licenses of the components above give you over this software.
+of Service (https://whoslive.io/terms) and Privacy Policy (https://whoslive.io/privacy). As their "Open-source
+software" section says (https://whoslive.io/terms#open-source), nothing in those terms limits the rights the GNU
+General Public License or the licenses of the components above give you over this software.
 
 4. Trademarks
 

@@ -1,9 +1,12 @@
-// Packs the complete source of every copyleft component of OBS's engine (copyleft: true in LICENSES/components.json:
-// obs-studio-node, Streamlabs' OBS Studio with its submodules, FFmpeg, x264, LAME, SRT, libdatachannel and the obs-deps
-// scripts that built them) at the exact commits the shipped engine was built from, into
-// release/engine-sources-<version>.tar.gz. release.yml attaches it to every release, next to the installer: that is how
-// the app gives its users the source the GPL, LGPL and MPL require.
+// Packs the complete source of every component marked source: true in LICENSES/components.json (obs-studio-node,
+// Streamlabs' OBS Studio with its submodules, FFmpeg, x264, every library compiled into them, the obs-deps scripts and
+// patches that built them, CEF's and Electron's FFmpeg) at the exact commits shipped, into
+// sources/engine-sources-<version>.tar.gz. release.yml attaches it to every release, next to the installer: that is how
+// the app gives its users the corresponding source the GPL, LGPL and MPL require. A bundle already built from the same
+// components.json is kept, so CI can cache it and an upstream outage doesn't block a release.
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -13,7 +16,13 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const manifest = JSON.parse(await readFile(path.join(ROOT, "LICENSES/components.json"), "utf8"));
 const { version } = manifest.engine;
 const name = `engine-sources-${version}`;
-const out = path.join(ROOT, "release", `${name}.tar.gz`);
+const out = path.join(ROOT, "sources", `${name}.tar.gz`);
+const stamp = `${out}.manifest-sha256`;
+const manifestSum = createHash("sha256").update(await readFile(path.join(ROOT, "LICENSES/components.json"))).digest("hex");
+if (existsSync(out) && existsSync(stamp) && (await readFile(stamp, "utf8")).trim() === manifestSum) {
+  console.log(`${path.relative(ROOT, out)} is up to date`);
+  process.exit(0);
+}
 
 const git = (cwd, ...args) => execFileSync("git", args, { cwd, stdio: ["ignore", "ignore", "inherit"] });
 
@@ -47,7 +56,7 @@ try {
     "Each folder is the complete source of one component at the commit or release the shipped binaries were built from:",
     "",
   ];
-  for (const c of manifest.components.filter((x) => x.copyleft)) {
+  for (const c of manifest.components.filter((x) => x.source || x.inside)) {
     const dir = path.join(top, c.id);
     if (c.git) {
       await mkdir(dir);
@@ -63,7 +72,7 @@ try {
       await download(c.archive, path.join(dir, path.basename(new URL(c.archive).pathname)));
       lines.push(`${c.id}/  ${c.name} ${c.version} (${c.license}): ${c.archive}`);
     } else {
-      lines.push(`(${c.name}, ${c.license}: ${c.sourceNote})`);
+      lines.push(`(${c.name}, ${c.license}: part of ${c.inside}/)`);
     }
     if (c.patchesNote) lines.push(`    ${c.patchesNote}`);
   }
@@ -74,6 +83,7 @@ try {
   await cp(path.join(ROOT, "LICENSES/texts"), path.join(top, "texts"), { recursive: true });
   await mkdir(path.dirname(out), { recursive: true });
   execFileSync("tar", ["-czf", out, "-C", work, name], { stdio: "inherit" });
+  await writeFile(stamp, manifestSum);
   console.log(`${path.relative(ROOT, out)}: ${((await stat(out)).size / 1048576).toFixed(1)} MB`);
 } finally {
   await rm(work, { recursive: true, force: true });

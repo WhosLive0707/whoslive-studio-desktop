@@ -1,0 +1,1 @@
+lazy-val 1.0.5 is licensed under MIT, copyright Vladimir Krivosheev. The package publishes no license file; see https://github.com/develar/lazy-val.
