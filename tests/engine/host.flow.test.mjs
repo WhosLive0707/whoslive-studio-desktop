@@ -139,7 +139,22 @@ test("Studio drives OBS: scene, devices, mixer, preview, then a stream that reac
   assert.ok(log.filter((e) => e[0] === "remove-item" && e[1] === "wl-cam").length >= 2);
   assert.equal(made(log).filter((e) => e[1] === "dshow_input").length, 1); // the camera was never recreated
 
+  // Sound-only sources go on their own output channels (OBS only mixes what's on one), never the program's channel 0.
+  log = h.osnLog();
+  const channels = log.filter((e) => e[0] === "output-source" && e[1] > 0 && e[2]);
+  assert.deepEqual(new Set(channels.map((e) => e[2])), new Set(["wl-mic", "wl-console"]));
+  assert.notEqual(channels.find((e) => e[2] === "wl-mic")[1], channels.find((e) => e[2] === "wl-console")[1]);
+  assert.ok(!channels.some((e) => e[2] === "wl-cam" || e[2] === "wl-game"));
+
   assert.deepEqual(await h.call("setAudio", { mic: { volume: 0.8, monitor: "off", syncMs: 120 } }), { ok: true });
+  assert.deepEqual(h.osnLog().filter((e) => e[0] === "volume" && e[1] === "wl-mic").at(-1), ["volume", "wl-mic", 0.8]);
+  assert.ok(!h.osnLog().some((e) => e[0] === "input-volume"), "IInput.volume (broken in obs-studio-node 0.27) is never used");
+  // Over 100%: the fader at 100% and OBS's Gain filter for the rest (400% = +12.04 dB); back under 100% takes it off.
+  await h.call("setAudio", { mic: { volume: 4, monitor: "off", syncMs: 120 } });
+  assert.deepEqual(h.osnLog().filter((e) => e[0] === "volume" && e[1] === "wl-mic").at(-1), ["volume", "wl-mic", 1]);
+  await h.call("setAudio", { mic: { volume: 2, monitor: "off", syncMs: 120 } });
+  assert.deepEqual(h.osnLog().filter((e) => e[0] === "filter" && e[1] === "wl-mic-gain").at(-1), ["filter", "wl-mic-gain", { db: 6.02 }]);
+  await h.call("setAudio", { mic: { volume: 0.8, monitor: "off", syncMs: 120 } });
   assert.deepEqual(h.osnLog().filter((e) => e[0] === "volume" && e[1] === "wl-mic").at(-1), ["volume", "wl-mic", 0.8]);
   // A source Studio drops and adds back (a rebuilt scene) comes back with its mixer settings, not OBS's 100%.
   await h.call("setScene", { ...swapped, sources: swapped.sources.filter((x) => x.id !== "mic") });
@@ -148,6 +163,11 @@ test("Studio drives OBS: scene, devices, mixer, preview, then a stream that reac
   const recreated = log.findLastIndex((e) => e[0] === "input" && e[2] === "wl-mic");
   assert.ok(recreated > log.findIndex((e) => e[0] === "release" && e[1] === "wl-mic"), "the mic was recreated");
   assert.deepEqual(log.slice(recreated).find((e) => e[0] === "volume" && e[1] === "wl-mic"), ["volume", "wl-mic", 0.8]);
+  // Dropping the mic took it off its output channel and destroyed its fader; adding it back put it on one again.
+  const dropped = log.findLastIndex((e) => e[0] === "release" && e[1] === "wl-mic");
+  assert.ok(log.slice(0, dropped).some((e) => e[0] === "output-source" && e[1] > 0 && e[2] === null));
+  assert.ok(log.slice(0, dropped).some((e) => e[0] === "fader-destroy" && e[1] === "wl-mic"));
+  assert.ok(log.slice(recreated).some((e) => e[0] === "output-source" && e[1] > 0 && e[2] === "wl-mic"));
   assert.deepEqual(await h.call("preview", { show: true, hwnd: new Uint8Array(8), rect: { x: 10, y: 20, width: 960, height: 540 } }), { shown: true });
   assert.ok(h.osnLog().some((e) => e[0] === "resize" && e[2] === 960 && e[3] === 540));
 

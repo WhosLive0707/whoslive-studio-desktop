@@ -33,8 +33,10 @@ class Input {
     return this._volume;
   }
   set volume(v) {
-    this._volume = v;
-    log.push(["volume", this.name, v]);
+    // The real IInput.volume is broken in obs-studio-node 0.27.x: the client sends a 32-bit float, the server reads a
+    // 64-bit double (osn-input.cpp SetVolume), and OBS gets a near-zero volume. The engine must never use it.
+    log.push(["input-volume", this.name, v]);
+    throw new Error("IInput.volume doesn't work in obs-studio-node 0.27 (use a fader)");
   }
   update(s) {
     Object.assign(this.settings, s);
@@ -157,8 +159,30 @@ module.exports = {
   VideoFactory: { create: () => ({ video: null, skippedFrames: 0, encodedFrames: 0, destroy() { log.push(["video-destroy"]); } }) },
   SceneFactory: { create: (n) => new Scene(n), createPrivate: (n) => new Scene(n, true) },
   TransitionFactory: { create: () => ({ set() {}, release() {} }) },
-  Global: { setOutputSource() {}, cpuPercentage: 3.2, currentFrameRate: 60, averageFrameRenderTime: 1.1, laggedFrames: 0 },
+  Global: { setOutputSource: (ch, src) => log.push(["output-source", ch, src?.name ?? null]), cpuPercentage: 3.2, currentFrameRate: 60, averageFrameRenderTime: 1.1, laggedFrames: 0 },
   InputFactory: { create: (id, name, s) => new Input(id, name, s) },
+  // Like OBS's fader: mul sets the attached source's volume, capped at 100% (0 dB).
+  FaderFactory: {
+    create: () => ({
+      src: null,
+      _mul: 1,
+      attach(i) {
+        this.src = i;
+        log.push(["fader-attach", i.name]);
+      },
+      destroy() {
+        log.push(["fader-destroy", this.src?.name ?? null]);
+      },
+      get mul() {
+        return this._mul;
+      },
+      set mul(v) {
+        this._mul = Math.max(0, Math.min(1, v));
+        if (this.src) this.src._volume = this._mul;
+        log.push(["volume", this.src?.name ?? null, this._mul]);
+      },
+    }),
+  },
   VolmeterFactory: { create: () => ({ attach() {}, destroy() {} }) },
   FilterFactory: { create: (id, name, s) => ({ id, name, settings: { ...s }, update(x) { Object.assign(this.settings, x); log.push(["filter", name, { ...this.settings }]); }, release() {} }) },
   VideoEncoderFactory: {
