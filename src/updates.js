@@ -108,9 +108,13 @@ export class AppUpdates {
     if (!closed) this.restarting = false;
   }
   /** From the app's window-all-closed while restarting: install and run the new version. */
-  install() {
+  async install() {
     this.restarting = false;
-    this.env.updater.quitAndInstall(true, true);
+    // The installer starts before the app quits, so the engine must be gone first (main.js ENGINE_QUIT_MS).
+    await Promise.resolve(this.env.beforeInstall?.()).catch(() => undefined);
+    // Not silent: the installer's progress bar shows while it works (the engine makes it 30-60 s), and it opens the
+    // new version when done. Updates skip its license page.
+    this.env.updater.quitAndInstall(false, true);
   }
   set(s) {
     this.state = s;
