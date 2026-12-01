@@ -5,8 +5,9 @@
 ;   - OBS's engine (resources\obs-studio-node\obs64.exe) counts as the app, and it could outlive the app's quit.
 ;   - The official app lives in ...\Programs\@studiodesktop and Beta in ...\Programs\@studiodesktop-dev, so a running
 ;     Beta app counted as the official one; one started as administrator can't be closed by the installer at all.
-; These hooks close only what runs from this install folder (with the "\"), whole process trees, and never another
-; folder's processes or a creator's own OBS.
+; These hooks close only what runs from this install folder (with the "\"), one process at a time, and never another
+; folder's processes or a creator's own OBS. Never whole trees: the updater starts this installer from the app, so
+; ending the app's tree would end the installer too.
 
 !include "getProcessInfo.nsh"
 Var wlPid
@@ -16,12 +17,12 @@ Var wlLeft
 ; of any still running.
 !macro wlStopInstalled
   ${GetProcessInfo} 0 $wlPid $1 $2 $3 $4
-  nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d = '$INSTDIR\'; $$me = $wlPid; for ($$i = 0; $$i -lt 30; $$i++) { $$p = @(Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$d, [StringComparison]::OrdinalIgnoreCase) -and $$_.ProcessId -ne $$me }); if ($$p.Count -eq 0) { exit 0 }; foreach ($$x in $$p) { taskkill.exe /F /T /PID $$x.ProcessId 2>&1 | Out-Null }; Start-Sleep -Milliseconds 500 }; (($$p | ForEach-Object { $$_.Name }) | Sort-Object -Unique) -join ', '; exit 1"`
+  nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d = '$INSTDIR\'; $$me = $wlPid; for ($$i = 0; $$i -lt 30; $$i++) { $$p = @(Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$d, [StringComparison]::OrdinalIgnoreCase) -and $$_.ProcessId -ne $$me }); if ($$p.Count -eq 0) { exit 0 }; foreach ($$x in $$p) { Stop-Process -Id $$x.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 500 }; (($$p | ForEach-Object { $$_.Name }) | Sort-Object -Unique) -join ', '; exit 1"`
   Pop $R0
   Pop $wlLeft
   ${if} $R0 == "error"
     ; No PowerShell: fall back to the app's own executable, by name, current user only.
-    nsExec::Exec `"$SYSDIR\cmd.exe" /C taskkill /F /T /IM "${APP_EXECUTABLE_FILENAME}" /FI "USERNAME eq %USERNAME%"`
+    nsExec::Exec `"$SYSDIR\cmd.exe" /C taskkill /F /IM "${APP_EXECUTABLE_FILENAME}" /FI "USERNAME eq %USERNAME%"`
     Pop $R0
     StrCpy $R0 0
     StrCpy $wlLeft ""
