@@ -12,6 +12,7 @@ import { encoderInfo, encoderSettings, pickEncoder } from "./encoders.js";
 import { itemTransform, levelToFactor, sameTransform, smoothFactor } from "./layout.js";
 import { diffScene, emptyDiff, planScene } from "./scene.js";
 import { RelayLink } from "./relay.js";
+import { AUDIO_ONLY } from "./sources.js";
 import { clipLayer, programItem, programLayer, programMap, programRegion } from "./vertical.js";
 
 /* global require */
@@ -55,6 +56,9 @@ const st = {
   audioTrack: null,
   filters: new Map(), // layer id -> opacity filter
   volmeters: new Map(), // studio id -> IVolmeter
+  faders: new Map(), // studio id -> { fader, input }: how a source's volume is set (see setVolume)
+  gains: new Map(), // studio id -> { filter, input }: OBS's Gain filter for a volume over 100%
+  channels: new Map(), // studio id -> output channel (1-63) of a sound-only source (mic, desktop audio, app audio)
   levels: new Map(), // studio id -> dB (magnitude)
   sizes: new Map(), // studio id -> { width, height }
   factors: new Map(), // layer id -> current Scale to sound factor
@@ -126,6 +130,8 @@ function shutdown() {
   try {
     if (st.display) osn.NodeObs.OBS_content_destroyDisplay(st.display);
     for (const v of st.volmeters.values()) v.destroy();
+    for (const { fader } of st.faders.values()) fader.destroy();
+    for (const ch of st.channels.values()) osn.Global.setOutputSource(ch, null);
     dropVertical();
     for (const { item } of st.items.values()) item.remove();
     for (const [id, i] of st.inputs) if (!st.progs.has(id)) i.release();
@@ -382,6 +388,10 @@ function createInput(osn, input) {
     const i = osn.InputFactory.create(input.obsId, obsName(input.id), input.settings);
     if (input.kind === "camera") i.muted = !input.audio;
     st.inputs.set(input.id, i);
+    // A sound-only source has no layer in any scene, and OBS only mixes what's on an output channel (the program's
+    // transition on channel 0 and what it shows): without its own channel a mic or desktop audio is metered and
+    // monitored but never reaches the stream.
+    if (AUDIO_ONLY.has(input.kind)) addToMix(input.id, i);
     // Its mixer settings, when Studio has sent them (a camera's sound only while it's on).
     const mix = mixer.get(input.id);
     if (mix && (input.kind !== "camera" || input.audio)) applyMix(input.id, i, mix);
@@ -399,6 +409,8 @@ function createInput(osn, input) {
 function removeInput(id) {
   st.volmeters.get(id)?.destroy();
   st.volmeters.delete(id);
+  dropVolume(id);
+  removeFromMix(id);
   st.levels.delete(id);
   st.sizes.delete(id);
   const p = st.progs.get(id);
@@ -624,7 +636,7 @@ function setAudio(map) {
 }
 
 function applyMix(id, i, a) {
-  if (typeof a.volume === "number") i.volume = Math.max(0, Math.min(4, a.volume));
+  if (typeof a.volume === "number") setVolume(id, i, a.volume);
   if (typeof a.muted === "boolean") i.muted = a.muted;
   if (a.monitor in OBS.monitor) i.monitoringType = OBS.monitor[a.monitor];
   if (typeof a.syncMs === "number") {
@@ -632,6 +644,107 @@ function applyMix(id, i, a) {
     i.syncOffset = { sec: Math.floor(ms / 1000), nsec: (ms % 1000) * 1_000_000 };
   }
   if (typeof a.noiseSuppression === "boolean") setNoiseSuppression(id, i, a.noiseSuppression);
+}
+
+/**
+ * A source's volume (0-4, Studio's 0-400%). Never through IInput.volume: obs-studio-node 0.27.x sends that value as a
+ * 32-bit float and its server reads it as a 64-bit double (osn-input.cpp SetVolume: value_union.fp64), so OBS gets a
+ * near-zero or garbage volume and the source goes silent (its meter, which is after the volume, goes flat with it).
+ * IFader.mul goes through a call that reads the float it's sent (osn-fader.cpp SetMultiplier: fp32) but stops at
+ * 100% (OBS's faders top out at 0 dB), so anything over 100% is OBS's own Gain filter on top.
+ */
+function setVolume(id, input, volume) {
+  const v = Number.isFinite(volume) ? Math.max(0, Math.min(4, volume)) : 1;
+  let f = st.faders.get(id);
+  if (f && f.input !== input) {
+    dropVolume(id); // the source was recreated: a fresh fader for the new one
+    f = null;
+  }
+  try {
+    if (!f) {
+      const fader = st.osn.FaderFactory.create(OBS.faderIEC);
+      fader.attach(input);
+      f = { fader, input };
+      st.faders.set(id, f);
+    }
+    f.fader.mul = Math.min(1, v);
+  } catch (e) {
+    log("audio", "error", `volume: ${e?.message ?? e}`);
+  }
+  const g = st.gains.get(id);
+  const have = g && g.input === input ? g : null;
+  if (g && !have) st.gains.delete(id);
+  try {
+    if (v > 1) {
+      const db = Math.round(20 * Math.log10(v) * 100) / 100;
+      if (have) have.filter.update({ db });
+      else {
+        const filter = st.osn.FilterFactory.create("gain_filter", obsName(`${id}-gain`), { db });
+        input.addFilter(filter);
+        st.gains.set(id, { filter, input });
+      }
+    } else if (have) {
+      input.removeFilter(have.filter);
+      have.filter.release();
+      st.gains.delete(id);
+    }
+  } catch (e) {
+    log("audio", "error", `gain: ${e?.message ?? e}`);
+  }
+}
+
+/** A removed source's fader and gain filter. */
+function dropVolume(id) {
+  const f = st.faders.get(id);
+  st.faders.delete(id);
+  try {
+    f?.fader.destroy();
+  } catch {
+    /* gone with OBS */
+  }
+  const g = st.gains.get(id);
+  st.gains.delete(id);
+  try {
+    g?.filter.release();
+  } catch {
+    /* gone with its source */
+  }
+}
+
+/** OBS's output channels: 0 is the program, 1-63 are free for sound-only sources. */
+const MAX_CHANNELS = 64;
+function addToMix(id, input) {
+  const used = new Set(st.channels.values());
+  let ch = st.channels.get(id);
+  if (ch === undefined) {
+    for (let c = 1; c < MAX_CHANNELS; c++) {
+      if (!used.has(c)) {
+        ch = c;
+        break;
+      }
+    }
+  }
+  if (ch === undefined) {
+    log("audio", "error", `no free output channel for ${id}`);
+    return;
+  }
+  try {
+    st.osn.Global.setOutputSource(ch, input);
+    st.channels.set(id, ch);
+  } catch (e) {
+    log("audio", "error", `output channel ${ch}: ${e?.message ?? e}`);
+  }
+}
+
+function removeFromMix(id) {
+  const ch = st.channels.get(id);
+  if (ch === undefined) return;
+  st.channels.delete(id);
+  try {
+    st.osn.Global.setOutputSource(ch, null);
+  } catch {
+    /* gone with OBS */
+  }
 }
 
 /** Studio's mic noise suppression, as OBS's own Noise Suppression filter (RNNoise), so a saved setup sounds the same. */
