@@ -140,6 +140,14 @@ test("Studio drives OBS: scene, devices, mixer, preview, then a stream that reac
   assert.equal(made(log).filter((e) => e[1] === "dshow_input").length, 1); // the camera was never recreated
 
   assert.deepEqual(await h.call("setAudio", { mic: { volume: 0.8, monitor: "off", syncMs: 120 } }), { ok: true });
+  assert.deepEqual(h.osnLog().filter((e) => e[0] === "volume" && e[1] === "wl-mic").at(-1), ["volume", "wl-mic", 0.8]);
+  // A source Studio drops and adds back (a rebuilt scene) comes back with its mixer settings, not OBS's 100%.
+  await h.call("setScene", { ...swapped, sources: swapped.sources.filter((x) => x.id !== "mic") });
+  await h.call("setScene", swapped);
+  log = h.osnLog();
+  const recreated = log.findLastIndex((e) => e[0] === "input" && e[2] === "wl-mic");
+  assert.ok(recreated > log.findIndex((e) => e[0] === "release" && e[1] === "wl-mic"), "the mic was recreated");
+  assert.deepEqual(log.slice(recreated).find((e) => e[0] === "volume" && e[1] === "wl-mic"), ["volume", "wl-mic", 0.8]);
   assert.deepEqual(await h.call("preview", { show: true, hwnd: new Uint8Array(8), rect: { x: 10, y: 20, width: 960, height: 540 } }), { shown: true });
   assert.ok(h.osnLog().some((e) => e[0] === "resize" && e[2] === 960 && e[3] === 540));
 

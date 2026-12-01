@@ -382,6 +382,9 @@ function createInput(osn, input) {
     const i = osn.InputFactory.create(input.obsId, obsName(input.id), input.settings);
     if (input.kind === "camera") i.muted = !input.audio;
     st.inputs.set(input.id, i);
+    // Its mixer settings, when Studio has sent them (a camera's sound only while it's on).
+    const mix = mixer.get(input.id);
+    if (mix && (input.kind !== "camera" || input.audio)) applyMix(input.id, i, mix);
     if (i.outputFlags & OBS.outputAudio) {
       const v = osn.VolmeterFactory.create(OBS.faderIEC);
       v.attach(i);
@@ -604,21 +607,31 @@ function soundTick() {
   }
 }
 
-/** Mixer settings: { [sourceId]: { volume (0-4, Studio's slider goes to 400%), muted, monitor: "off"|"only"|"output", syncMs } }. */
+/**
+ * Mixer settings: { [sourceId]: { volume (0-4, Studio's slider goes to 400%), muted, monitor: "off"|"only"|"output", syncMs } }.
+ * Kept per source: an input created or recreated later (a scene change, another device) starts with its own settings,
+ * not OBS's defaults. Studio only sends the map again when it changes.
+ */
+const mixer = new Map();
 function setAudio(map) {
   for (const [id, a] of Object.entries(map ?? {})) {
+    if (!a || typeof a !== "object") continue;
+    mixer.set(id, a);
     const i = st.inputs.get(id);
-    if (!i || !a || typeof a !== "object") continue;
-    if (typeof a.volume === "number") i.volume = Math.max(0, Math.min(4, a.volume));
-    if (typeof a.muted === "boolean") i.muted = a.muted;
-    if (a.monitor in OBS.monitor) i.monitoringType = OBS.monitor[a.monitor];
-    if (typeof a.syncMs === "number") {
-      const ms = Math.max(0, Math.min(5000, Math.round(a.syncMs)));
-      i.syncOffset = { sec: Math.floor(ms / 1000), nsec: (ms % 1000) * 1_000_000 };
-    }
-    if (typeof a.noiseSuppression === "boolean") setNoiseSuppression(id, i, a.noiseSuppression);
+    if (i) applyMix(id, i, a);
   }
   return { ok: true };
+}
+
+function applyMix(id, i, a) {
+  if (typeof a.volume === "number") i.volume = Math.max(0, Math.min(4, a.volume));
+  if (typeof a.muted === "boolean") i.muted = a.muted;
+  if (a.monitor in OBS.monitor) i.monitoringType = OBS.monitor[a.monitor];
+  if (typeof a.syncMs === "number") {
+    const ms = Math.max(0, Math.min(5000, Math.round(a.syncMs)));
+    i.syncOffset = { sec: Math.floor(ms / 1000), nsec: (ms % 1000) * 1_000_000 };
+  }
+  if (typeof a.noiseSuppression === "boolean") setNoiseSuppression(id, i, a.noiseSuppression);
 }
 
 /** Studio's mic noise suppression, as OBS's own Noise Suppression filter (RNNoise), so a saved setup sounds the same. */

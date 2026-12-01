@@ -20,7 +20,7 @@ class Input {
     this.outputFlags = /wasapi|dshow|browser|ffmpeg/.test(id) ? 3 : 1;
     this.width = id === "dshow_input" ? 1280 : 1920;
     this.height = id === "dshow_input" ? 720 : 1080;
-    this.volume = 1;
+    this._volume = 1;
     this.muted = false;
     this.monitoringType = 0;
     this.syncOffset = { sec: 0, nsec: 0 };
@@ -28,6 +28,13 @@ class Input {
     this.released = false;
     this.properties = { get: (p) => ({ details: { items: [{ name: `${id} first`, value: `${id}:${p}:1` }, { name: "none", value: "" }] } }) };
     log.push(["input", id, name]);
+  }
+  get volume() {
+    return this._volume;
+  }
+  set volume(v) {
+    this._volume = v;
+    log.push(["volume", this.name, v]);
   }
   update(s) {
     Object.assign(this.settings, s);
