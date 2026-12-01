@@ -604,12 +604,12 @@ function soundTick() {
   }
 }
 
-/** Mixer settings: { [sourceId]: { volume (0-1.5), muted, monitor: "off"|"only"|"output", syncMs } }. */
+/** Mixer settings: { [sourceId]: { volume (0-4, Studio's slider goes to 400%), muted, monitor: "off"|"only"|"output", syncMs } }. */
 function setAudio(map) {
   for (const [id, a] of Object.entries(map ?? {})) {
     const i = st.inputs.get(id);
     if (!i || !a || typeof a !== "object") continue;
-    if (typeof a.volume === "number") i.volume = Math.max(0, Math.min(1.5, a.volume));
+    if (typeof a.volume === "number") i.volume = Math.max(0, Math.min(4, a.volume));
     if (typeof a.muted === "boolean") i.muted = a.muted;
     if (a.monitor in OBS.monitor) i.monitoringType = OBS.monitor[a.monitor];
     if (typeof a.syncMs === "number") {
