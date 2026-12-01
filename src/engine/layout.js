@@ -35,6 +35,8 @@ export function cleanLayer(l) {
     flipY: l.flipY === true,
     visible: l.visible !== false,
     opacity: Math.max(0, Math.min(1, num(l.opacity, 1))),
+    // Studio's selected layer: OBS draws its selection box and handles in the preview only.
+    selected: l.selected === true,
     sound: cleanSound(l.sound),
   };
 }
