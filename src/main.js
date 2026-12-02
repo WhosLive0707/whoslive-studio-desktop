@@ -14,6 +14,7 @@ import { promptText } from "./prompt.js";
 import { loadSettings, MAX_LOCAL_PAGES, saveSettings } from "./settings.js";
 import { parseSignInReturn, signInLink } from "./signIn.js";
 import { chromeIdentity, cleanStudioUrl, MENU_ACTIONS, openTarget, originOf, STUDIO_CHOICES, trustedOrigins } from "./studio.js";
+import { UpdateBanner } from "./updateBanner.js";
 import { AppUpdates } from "./updates.js";
 
 const DIST = __dirname;
@@ -40,11 +41,18 @@ const isTrusted = (url) => {
 };
 let win = null;
 let updates = null;
+/** Title-bar update notice. Not part of the page and not an OBS source. */
+let banner = null;
 let sources;
 const obs = new ObsReader();
 /** OBS's engine (libobs) for capture, encoding and streaming in the downloadable app: started on Studio's first call. */
 let engine = null;
-const useEngine = () => engine ??= new EngineClient({ version: app.getVersion(), log: (stage, level, msg) => { if (level === "error") console.error(`[engine] ${stage}: ${msg}`); } });
+const useEngine = () => engine ??= new EngineClient({
+  version: app.getVersion(),
+  log: (stage, level, msg) => { if (level === "error") console.error(`[engine] ${stage}: ${msg}`); },
+  onLive: (live) => updates?.setLive(live),
+  onPreview: () => banner?.place(),
+});
 /** Studio's overlays for the engine's stream (overlayFeed.js): started on Studio's first call. */
 let overlayFeed = null;
 /** The Studio page the overlay pages answer (its side of their video connections). */
@@ -397,10 +405,30 @@ function createWindow() {
     saveSettings(settings);
   });
   win.on("closed", () => {
+    banner?.destroy();
+    banner = null;
     win = null;
     for (const w of BrowserWindow.getAllWindows()) if (!w.isDestroyed()) w.destroy();
   });
   void win.loadURL(studioUrl()).catch(() => void 0);
+  mountUpdateNotice();
+}
+/** The download / restart notice. Owned by Studio's window, so it follows it and closes with it. */
+function mountUpdateNotice() {
+  banner?.destroy();
+  banner = null;
+  if (!updates || !win || win.isDestroyed()) return;
+  banner = new UpdateBanner(win, {
+    preload: path.join(DIST, "update-preload.cjs"),
+    page: PAGE("update.html"),
+    previews: () => engine?.previewRects() ?? [],
+    onRestart: () => void updates?.restartNow(),
+    onLater: () => {
+      updates?.later();
+      if (win && !win.isDestroyed()) win.focus();
+    },
+  });
+  banner.render(updates.banner());
 }
 function useStudio(url) {
   settings.studioUrl = url;
@@ -539,9 +567,13 @@ app.whenReady().then(() => {
       updater: autoUpdater,
       version: app.getVersion(),
       ask: (w, o) => w && !w.isDestroyed() ? dialog.showMessageBox(w, o) : dialog.showMessageBox(o),
-      windows: () => BrowserWindow.getAllWindows(),
+      // The notice is not one of the windows a restart closes, or "Stay" on the busy dialog would dismiss it.
+      windows: () => BrowserWindow.getAllWindows().filter((w) => w !== banner?.window),
       main: () => win,
-      changed: () => buildMenu(),
+      changed: () => {
+        buildMenu();
+        banner?.render(updates?.banner() ?? null);
+      },
       beforeInstall: engineGone
     });
     updates.start();
