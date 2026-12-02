@@ -19,7 +19,8 @@ Studio (web page in the app)  --whosliveDesktop.engine-->  app main process (src
 ```
 
 - **Studio stays the UI.** It sends its scene (sources and layers) and mixer settings, gets devices, levels and
-  stats back, and shows OBS's preview in its preview tile. The preview is a native window the app places over the tile.
+  stats back, and shows OBS's preview in its preview tile. The preview is a native window under the page
+  (`renderAtBottom`), and the window is transparent, so the page's handles receive the mouse and the picture shows through.
 - **OBS does capture, composition and encoding.** OBS runs in its own process (obs64.exe), so a crashing driver
   can't take Studio down; the engine restarts.
 - **The relay doesn't change.** OBS publishes RTMP to an ffmpeg on this PC. ffmpeg rewraps the stream as Matroska
@@ -36,7 +37,7 @@ Studio (web page in the app)  --whosliveDesktop.engine-->  app main process (src
 | `devices()` | `{ cameras, mics, speakers, monitors, windows, games, apps, encoders }`. Each device is `{ id, name }` with the names Windows uses. |
 | `setScene(scene)` | Sends the whole active scene (debounce it). The engine only changes what changed. |
 | `setAudio({ [sourceId]: { volume, muted, monitor: "off"/"only"/"output", syncMs } })` | Mixer settings. |
-| `preview(rect, show)` | Shows OBS's preview over the tile. `rect` is in CSS pixels of the page. Hide it while menus or dialogs cover the tile. |
+| `preview(rect, show)` | Shows OBS's preview in the tile, under the page. `rect` is in CSS pixels of the page. Hide it while menus or dialogs cover the tile. |
 | `preview(rect, show, "vertical")` | The vertical picture's own preview over Studio's 9:16 tile (`engine.verticalPreview`). It shows once `setVerticalScene` has made the vertical canvas, so Studio sends the vertical scene while that tile is open, not only while live. |
 | `stream.start({ url, kbps, audioKbps?, prefer?, width?, height? })` | `url` is the relay URL with a fresh token, minted as today. `prefer` is an encoder id. |
 | `stream.reconnect(url)` | After `closed`: a fresh token, the same as the browser path's reconnect. |

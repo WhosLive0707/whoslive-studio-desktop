@@ -170,6 +170,7 @@ test("Studio drives OBS: scene, devices, mixer, preview, then a stream that reac
   assert.ok(log.slice(recreated).some((e) => e[0] === "output-source" && e[1] > 0 && e[2] === "wl-mic"));
   assert.deepEqual(await h.call("preview", { show: true, hwnd: new Uint8Array(8), rect: { x: 10, y: 20, width: 960, height: 540 } }), { shown: true });
   assert.ok(h.osnLog().some((e) => e[0] === "resize" && e[2] === 960 && e[3] === 540));
+  assert.ok(h.osnLog().some((e) => e[0] === "display" && e[1] === "wl-preview" && e[3] === true), "the preview is under the page");
 
   const relay = await startRelay();
   t.after(() => relay.wss.close());
@@ -242,6 +243,7 @@ test("the vertical picture: its own canvas and layers, the main picture's copies
   const mainVid = log.find((e) => e[0] === "display" && e[1] === "wl-preview")?.[2];
   const vDisplay = log.find((e) => e[0] === "display" && e[1] === "wl-preview-vertical");
   assert.ok(vDisplay, "the vertical preview display was made");
+  assert.equal(vDisplay[3], true, "the vertical preview is under the page too");
   assert.ok(vDisplay[2] !== null && vDisplay[2] !== mainVid && vDisplay[2] !== 1, "it draws the vertical canvas");
   assert.ok(log.some((e) => e[0] === "resize" && e[1] === "wl-preview-vertical" && e[2] === 270 && e[3] === 480));
   // Moving the tile moves it; hiding it parks it off screen; the main preview is a separate display.

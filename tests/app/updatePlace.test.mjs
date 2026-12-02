@@ -17,6 +17,19 @@ test("the notice sits in the title bar, clear of the caption buttons and the pag
   assert.ok(rect.y + rect.height <= frame.content.y);
 });
 
+test("a title strip drawn inside the page still holds the notice above the picture", () => {
+  const overlaid = {
+    window: { x: 10, y: 20, width: 1600, height: 900 },
+    content: { x: 10, y: 20, width: 1600, height: 900 },
+    fullScreen: false,
+  };
+  const rect = placeUpdateNotice(overlaid, { width: 300, height: 26 }, [
+    { x: 200, y: 48, width: 1200, height: 700 },
+  ], { captionPad: 156 });
+  assert.deepEqual(rect, { x: 10 + 1600 - 156 - 300, y: 23, width: 300, height: 26 });
+  assert.ok(rect.y + rect.height <= overlaid.content.y + 32);
+});
+
 test("full screen uses a corner that misses the preview tiles", () => {
   const full = {
     window: { x: 0, y: 0, width: 1920, height: 1080 },

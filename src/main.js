@@ -363,7 +363,10 @@ function createWindow() {
     minHeight: 640,
     show: false,
     title: "WhosLive Studio",
-    backgroundColor: "#070b12",
+    // The client area is transparent so OBS's preview, drawn under the page, shows through. The native frame
+    // stays (title bar, caption buttons, the menu). The update notice is its own window and keeps its background.
+    transparent: true,
+    backgroundColor: "#00000000",
     icon: ICON,
     autoHideMenuBar: true,
     webPreferences: {

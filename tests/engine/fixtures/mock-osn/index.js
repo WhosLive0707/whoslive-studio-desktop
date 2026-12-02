@@ -149,7 +149,7 @@ module.exports = {
     OBS_settings_getVideoDevices: () => [{ id: "Cam Link 4K:\\\\?\\usb#1", description: "Cam Link 4K" }],
     OBS_settings_getInputAudioDevices: () => [{ id: "default", description: "Default" }, { id: "{0.0.1}.{mic}", description: "Shure MV7" }],
     OBS_settings_getOutputAudioDevices: () => [{ id: "default", description: "Default" }],
-    OBS_content_createDisplay: (...a) => log.push(["display", a[1], a[4]?.vid ?? null]),
+    OBS_content_createDisplay: (...a) => log.push(["display", a[1], a[4]?.vid ?? null, a[3] === true]),
     OBS_content_setShouldDrawUI() {},
     OBS_content_setPaddingSize() {},
     OBS_content_setPaddingColor() {},
