@@ -72,6 +72,27 @@ jobs:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
 
+      # Antivirus judges an installer by who signed what: the app's programs are ours, OBS's game-capture injectors stay
+      # OBS's (electron-builder.config.cjs, signExts). A build that gets either wrong is never published.
+      - name: Check the signatures
+        shell: pwsh
+        run: |
+          $exe = node -p "require('./channels.json')['$env:WL_CHANNEL'].artifact"
+          $ours = @("release/$exe", "release/win-unpacked/$(node -p "require('./channels.json')['$env:WL_CHANNEL'].productName").exe")
+          $obs = Get-ChildItem release/win-unpacked/resources/obs-studio-node/data/obs-plugins/win-capture -Filter *.exe -ErrorAction SilentlyContinue
+          $bad = @()
+          foreach ($f in $ours) {
+            $s = Get-AuthenticodeSignature $f
+            "$($s.Status) $($s.SignerCertificate.Subject) $f"
+            if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'WhosLive') { $bad += $f }
+          }
+          foreach ($f in $obs) {
+            $s = Get-AuthenticodeSignature $f.FullName
+            "$($s.Status) $($s.SignerCertificate.Subject) $($f.Name)"
+            if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'OBS Project') { $bad += $f.Name }
+          }
+          if ($bad.Count) { throw "wrong or missing signature: $($bad -join ', ')" }
+
       # The corresponding source the GPL, LGPL and MPL require, attached to the release below next to the installer: the
       # engine's components at the commits it was built from, and this build's own app source.
       - name: Pack the source
