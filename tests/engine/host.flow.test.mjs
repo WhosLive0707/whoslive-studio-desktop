@@ -232,8 +232,27 @@ test("the vertical picture: its own canvas and layers, the main picture's copies
       { id: "V-cam", source: "cam", x: 0, y: 1300, w: 1080, h: 608, fit: "cover" },
     ],
   };
+  // Studio's 9:16 tile asks for the vertical preview before the vertical picture exists: it waits for the canvas.
+  const tile = { show: true, canvas: "vertical", hwnd: new Uint8Array(8), rect: { x: 1000, y: 20, width: 270, height: 480 } };
+  assert.deepEqual(await h.call("preview", tile), { shown: false, waiting: true });
+  assert.ok(!h.osnLog().some((e) => e[0] === "display" && e[1] === "wl-preview-vertical"));
   assert.deepEqual(await h.call("setVerticalScene", vscene), { changed: true });
   let log = h.osnLog();
+  // ...and shows once it does: its own display, drawing the vertical canvas (not the main one), at the tile.
+  const mainVid = log.find((e) => e[0] === "display" && e[1] === "wl-preview")?.[2];
+  const vDisplay = log.find((e) => e[0] === "display" && e[1] === "wl-preview-vertical");
+  assert.ok(vDisplay, "the vertical preview display was made");
+  assert.ok(vDisplay[2] !== null && vDisplay[2] !== mainVid && vDisplay[2] !== 1, "it draws the vertical canvas");
+  assert.ok(log.some((e) => e[0] === "resize" && e[1] === "wl-preview-vertical" && e[2] === 270 && e[3] === 480));
+  // Moving the tile moves it; hiding it parks it off screen; the main preview is a separate display.
+  assert.deepEqual(await h.call("preview", { ...tile, rect: { x: 1010, y: 30, width: 300, height: 533 } }), { shown: true });
+  assert.ok(h.osnLog().some((e) => e[0] === "resize" && e[1] === "wl-preview-vertical" && e[2] === 300 && e[3] === 533));
+  assert.deepEqual(await h.call("preview", { show: false, canvas: "vertical" }), { shown: false });
+  assert.ok(h.osnLog().some((e) => e[0] === "move" && e[1] === "wl-preview-vertical" && e[2] === -32000));
+  assert.deepEqual(await h.call("preview", { show: true, hwnd: new Uint8Array(8), rect: { x: 0, y: 0, width: 960, height: 540 } }), { shown: true });
+  assert.ok(h.osnLog().some((e) => e[0] === "display" && e[1] === "wl-preview" && e[2] === 1));
+  assert.deepEqual(await h.call("preview", tile), { shown: true });
+  log = h.osnLog();
   // The vertical layers live in their own scene, nested on the vertical canvas; each program copy is a scene too.
   assert.ok(log.some((e) => e[0] === "scene" && e[1] === "wl-vertical" && e[2] === true));
   assert.ok(log.some((e) => e[0] === "add-item" && e[1] === "wl-vertical" && e[2] === "wl-program"));
@@ -287,4 +306,12 @@ test("the vertical picture: its own canvas and layers, the main picture's copies
   log = h.osnLog();
   assert.ok(log.some((e) => e[0] === "video-destroy"));
   assert.ok(!log.some((e) => e[0] === "release" && e[1] === "wl-cam"));
+  // Its preview went first (a display never outlives its canvas); the main preview stays.
+  const vGone = log.findIndex((e) => e[0] === "display-destroy" && e[1] === "wl-preview-vertical");
+  assert.ok(vGone >= 0 && vGone < log.findLastIndex((e) => e[0] === "video-destroy"));
+  assert.ok(!log.some((e) => e[0] === "display-destroy" && e[1] === "wl-preview"));
+  // The tile is still open: the next vertical scene brings its preview back on the new canvas.
+  await h.call("setVerticalScene", vscene);
+  log = h.osnLog();
+  assert.equal(log.filter((e) => e[0] === "display" && e[1] === "wl-preview-vertical").length, 2);
 });

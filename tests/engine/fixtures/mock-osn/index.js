@@ -9,6 +9,7 @@ log.push = (e) => {
   return _push(e);
 };
 let nextItem = 1;
+let videos = 0;
 let worker = null;
 let volCb = null;
 
@@ -148,15 +149,15 @@ module.exports = {
     OBS_settings_getVideoDevices: () => [{ id: "Cam Link 4K:\\\\?\\usb#1", description: "Cam Link 4K" }],
     OBS_settings_getInputAudioDevices: () => [{ id: "default", description: "Default" }, { id: "{0.0.1}.{mic}", description: "Shure MV7" }],
     OBS_settings_getOutputAudioDevices: () => [{ id: "default", description: "Default" }],
-    OBS_content_createDisplay: (...a) => log.push(["display", a[1]]),
+    OBS_content_createDisplay: (...a) => log.push(["display", a[1], a[4]?.vid ?? null]),
     OBS_content_setShouldDrawUI() {},
     OBS_content_setPaddingSize() {},
     OBS_content_setPaddingColor() {},
     OBS_content_moveDisplay: (n, x, y) => log.push(["move", n, x, y]),
     OBS_content_resizeDisplay: (n, w, h) => log.push(["resize", n, w, h]),
-    OBS_content_destroyDisplay() {},
+    OBS_content_destroyDisplay: (n) => log.push(["display-destroy", n]),
   },
-  VideoFactory: { create: () => ({ video: null, skippedFrames: 0, encodedFrames: 0, destroy() { log.push(["video-destroy"]); } }) },
+  VideoFactory: { create: () => ({ vid: ++videos, video: null, skippedFrames: 0, encodedFrames: 0, destroy() { log.push(["video-destroy"]); } }) },
   SceneFactory: { create: (n) => new Scene(n), createPrivate: (n) => new Scene(n, true) },
   TransitionFactory: { create: () => ({ set() {}, release() {} }) },
   Global: { setOutputSource: (ch, src) => log.push(["output-source", ch, src?.name ?? null]), cpuPercentage: 3.2, currentFrameRate: 60, averageFrameRenderTime: 1.1, laggedFrames: 0 },

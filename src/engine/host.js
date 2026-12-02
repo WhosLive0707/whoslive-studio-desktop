@@ -62,7 +62,9 @@ const st = {
   levels: new Map(), // studio id -> dB (magnitude)
   sizes: new Map(), // studio id -> { width, height }
   factors: new Map(), // layer id -> current Scale to sound factor
-  display: null, // preview display name
+  displays: new Map(), // "main" | "vertical" -> preview display name
+  // Where Studio wants each picture's preview ({ hwnd, rect, show }): the vertical one is made once its canvas exists.
+  previews: new Map(),
   failedEncoders: [],
   timers: [],
 };
@@ -128,7 +130,8 @@ function shutdown() {
   const osn = st.osn;
   if (!osn) return { ok: true };
   try {
-    if (st.display) osn.NodeObs.OBS_content_destroyDisplay(st.display);
+    for (const name of st.displays.values()) osn.NodeObs.OBS_content_destroyDisplay(name);
+    st.displays.clear();
     for (const v of st.volmeters.values()) v.destroy();
     for (const { fader } of st.faders.values()) fader.destroy();
     for (const ch of st.channels.values()) osn.Global.setOutputSource(ch, null);
@@ -345,11 +348,21 @@ function setVerticalScene(scene) {
   st.vplan = next;
   if (syncLayers(vCol(), next.layers)) changed = true;
   if (syncPrograms()) changed = true;
+  // Studio's vertical preview tile, asked for before the canvas existed (or after it was recreated), shows it now.
+  if (!st.displays.has("vertical") && st.previews.get("vertical")?.show) {
+    try {
+      placePreview("vertical");
+    } catch (e) {
+      log("preview", "error", `vertical preview: ${e?.message ?? e}`);
+    }
+  }
   return { changed };
 }
 
 /** The vertical picture goes: its items, its program copies, its nested scene and canvas. */
 function dropVertical() {
+  // Its preview goes before its canvas (a display must never outlive the video context it draws).
+  dropDisplay("vertical");
   for (const [lid] of [...st.vitems]) removeItemFrom(st.vitems, lid);
   for (const p of st.progs.values()) for (const [lid] of [...p.items]) removeItemFrom(p.items, lid);
   try {
@@ -778,24 +791,60 @@ function handleBuffer(h) {
   throw new Error("No window to show the preview in");
 }
 
-/** The program picture in Studio's preview tile: a native child window over that part of Studio's window. */
-function preview({ hwnd, rect, show }) {
+/** Which picture a preview is about: "main" (default) or "vertical". */
+const previewCanvas = (c) => (c === "vertical" ? "vertical" : "main");
+
+function dropDisplay(canvas) {
+  const name = st.displays.get(canvas);
+  if (!name) return;
+  st.displays.delete(canvas);
+  try {
+    st.osn?.NodeObs.OBS_content_destroyDisplay(name);
+  } catch {
+    /* gone */
+  }
+}
+
+/** Puts a picture's preview where Studio last asked (made the first time; the vertical one needs its canvas). */
+function placePreview(canvas) {
   const osn = st.osn;
-  if (!show) {
-    if (st.display) osn.NodeObs.OBS_content_moveDisplay(st.display, -32000, -32000);
+  const want = st.previews.get(canvas);
+  const ctx = canvas === "vertical" ? st.vctx : st.ctx;
+  let name = st.displays.get(canvas);
+  if (!want?.show) {
+    if (name) osn.NodeObs.OBS_content_moveDisplay(name, -32000, -32000);
     return { shown: false };
   }
-  if (!st.display) {
-    st.display = "wl-preview";
-    osn.NodeObs.OBS_content_createDisplay(handleBuffer(hwnd), st.display, OBS.renderMain, false, st.ctx);
-    // OBS's own editing UI in the preview: the selection box and handles around the selected layer, as in OBS.
-    osn.NodeObs.OBS_content_setShouldDrawUI(st.display, true);
-    osn.NodeObs.OBS_content_setPaddingSize(st.display, 0);
-    osn.NodeObs.OBS_content_setPaddingColor(st.display, 5, 7, 15);
+  if (!ctx) return { shown: false, waiting: true };
+  if (!name) {
+    name = canvas === "vertical" ? "wl-preview-vertical" : "wl-preview";
+    osn.NodeObs.OBS_content_createDisplay(handleBuffer(want.hwnd), name, OBS.renderMain, false, ctx);
+    st.displays.set(canvas, name);
+    // OBS's own editing UI in the main preview: the selection box and handles around the selected layer, as in OBS.
+    // The vertical picture's layers are edited in Studio, so its preview is just the picture.
+    osn.NodeObs.OBS_content_setShouldDrawUI(name, canvas === "main");
+    osn.NodeObs.OBS_content_setPaddingSize(name, 0);
+    osn.NodeObs.OBS_content_setPaddingColor(name, 5, 7, 15);
   }
-  osn.NodeObs.OBS_content_moveDisplay(st.display, Math.round(rect.x), Math.round(rect.y));
-  osn.NodeObs.OBS_content_resizeDisplay(st.display, Math.max(1, Math.round(rect.width)), Math.max(1, Math.round(rect.height)));
+  const { rect } = want;
+  osn.NodeObs.OBS_content_moveDisplay(name, Math.round(rect.x), Math.round(rect.y));
+  osn.NodeObs.OBS_content_resizeDisplay(name, Math.max(1, Math.round(rect.width)), Math.max(1, Math.round(rect.height)));
   return { shown: true };
+}
+
+/**
+ * A picture in its Studio preview tile: a native child window over that part of Studio's window. canvas "vertical"
+ * is the vertical picture's own canvas (its 9:16 tile); it shows once Studio has sent the vertical scene.
+ */
+function preview({ hwnd, rect, show, canvas }) {
+  const c = previewCanvas(canvas);
+  if (!show) {
+    const had = st.previews.get(c);
+    st.previews.set(c, { ...(had ?? {}), show: false });
+    return placePreview(c);
+  }
+  st.previews.set(c, { hwnd, rect, show: true });
+  return placePreview(c);
 }
 
 /* ---------------- streaming ---------------- */

@@ -133,14 +133,17 @@ export class EngineClient {
     return this.initDone;
   }
 
-  /** Studio's preview tile rectangle (CSS pixels in its page) as the native preview window's place in this window. */
-  previewArgs(wc, { rect, show }) {
+  /** Studio's preview tile rectangle (CSS pixels in its page) as the native preview window's place in this window.
+   *  canvas: "vertical" for the vertical picture's 9:16 tile, the main picture otherwise. */
+  previewArgs(wc, { rect, show, canvas }) {
+    const which = canvas === "vertical" ? "vertical" : "main";
     const bw = BrowserWindow.fromWebContents(wc);
-    if (!bw || !show || !rect) return { show: false };
+    if (!bw || !show || !rect) return { show: false, canvas: which };
     const scale = screen.getDisplayMatching(bw.getBounds()).scaleFactor * wc.getZoomFactor();
     const n = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
     return {
       show: true,
+      canvas: which,
       hwnd: bw.getNativeWindowHandle(),
       rect: { x: n(rect.x) * scale, y: n(rect.y) * scale, width: Math.max(1, n(rect.width) * scale), height: Math.max(1, n(rect.height) * scale) },
     };
