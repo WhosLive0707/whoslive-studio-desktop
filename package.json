@@ -11,7 +11,7 @@
     "build": "node build.mjs",
     "start": "node build.mjs && electron .",
     "dist": "node build.mjs && electron-builder --config electron-builder.config.cjs --win --publish never",
-    "test": "node --test tests/engine/*.test.mjs"
+    "test": "node --test tests/engine/*.test.mjs tests/app/*.test.mjs"
   },
   "devDependencies": {
     "electron": "44.4.5",

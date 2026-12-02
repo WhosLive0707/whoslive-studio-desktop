@@ -12,6 +12,7 @@ import { ObsReader } from "./obs.js";
 import { kindOf, pickCaptureSource } from "./picker.js";
 import { promptText } from "./prompt.js";
 import { loadSettings, MAX_LOCAL_PAGES, saveSettings } from "./settings.js";
+import { parseSignInReturn, signInLink } from "./signIn.js";
 import { chromeIdentity, cleanStudioUrl, MENU_ACTIONS, openTarget, originOf, STUDIO_CHOICES, trustedOrigins } from "./studio.js";
 import { AppUpdates } from "./updates.js";
 
@@ -75,11 +76,43 @@ function dropShortcuts(wc) {
 }
 const menuItems = new Map();
 if (!app.requestSingleInstanceLock()) app.quit();
-app.on("second-instance", () => {
+app.on("second-instance", (_e, argv) => {
+  const link = signInLink(argv, SCHEME);
+  if (link) return void signInReturn(link);
   if (!win) return;
   if (win.isMinimized()) win.restore();
   win.focus();
 });
+app.on("open-url", (e, url) => {
+  e.preventDefault();
+  signInReturn(url);
+});
+/**
+ * Google sign-in finishes in the browser (whoslive.io's /auth/desktop with app=<scheme>), which hands the approval back
+ * as <scheme>://auth?h=<handoff>&g=<grant>. Windows gives that link to this app; the trusted Studio page gets
+ * { handoffId, grant } and claims its own sign-in with it. The grant is useless without the secret only that page holds.
+ */
+const SCHEME = CHANNEL.scheme;
+let schemeReady = false;
+function registerScheme() {
+  try {
+    schemeReady = app.isPackaged
+      ? app.setAsDefaultProtocolClient(SCHEME)
+      : process.defaultApp && process.argv[1]
+        ? app.setAsDefaultProtocolClient(SCHEME, process.execPath, [path.resolve(process.argv[1])])
+        : false;
+  } catch {
+    schemeReady = false;
+  }
+}
+function signInReturn(link) {
+  if (!win || win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  win.focus();
+  const r = parseSignInReturn(link, SCHEME);
+  const wc = win.webContents;
+  if (r && isTrusted(wc.getURL())) wc.send("desktop:signin-return", r);
+}
 const STUDIO_PERMISSIONS = new Set([
   "media",
   "display-capture",
@@ -146,7 +179,8 @@ function sender(e) {
 }
 function setUpBridge() {
   ipcMain.on("desktop:hello", (e) => {
-    e.returnValue = { trusted: isTrusted(e.senderFrame?.url), version: app.getVersion(), platform: process.platform, engine: engineAvailable() };
+    const ok = isTrusted(e.senderFrame?.url);
+    e.returnValue = { trusted: ok, version: app.getVersion(), platform: process.platform, engine: engineAvailable(), signIn: ok && schemeReady ? SCHEME : null };
   });
   ipcMain.handle("bs:open", (e, o) => {
     const owner = sender(e);
@@ -497,6 +531,7 @@ app.whenReady().then(() => {
   sources = new BrowserSources();
   app[UA_FALLBACK] = chromeIdentity(app[UA_FALLBACK] ?? "");
   setUpSession();
+  registerScheme();
   setUpBridge();
   if (app.isPackaged || process.env.WL_UPDATES_TEST) {
     if (!app.isPackaged) autoUpdater.forceDevUpdateConfig = true;
