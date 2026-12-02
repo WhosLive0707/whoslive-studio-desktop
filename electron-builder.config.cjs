@@ -27,6 +27,10 @@ module.exports = {
   win: {
     target: [{ target: "nsis", arch: ["x64"] }],
     icon: "assets/icon.png",
+    // OBS's game-capture helpers keep OBS's own signature. They inject into games, and antivirus trusts them by OBS's
+    // signature and hashes; re-signed as ours they look like a new, unknown injector (Norton flagged it). Everything
+    // else that is an .exe is signed as ours.
+    signExts: ["!inject-helper32.exe", "!inject-helper64.exe", "!get-graphics-offsets32.exe", "!get-graphics-offsets64.exe"],
     // Signed with Azure Artifact Signing; electron-builder reads AZURE_TENANT_ID, AZURE_CLIENT_ID and AZURE_CLIENT_SECRET from the environment.
     azureSignOptions: {
       publisherName: "WhosLive Inc.",
