@@ -818,7 +818,9 @@ function placePreview(canvas) {
   if (!ctx) return { shown: false, waiting: true };
   if (!name) {
     name = canvas === "vertical" ? "wl-preview-vertical" : "wl-preview";
-    osn.NodeObs.OBS_content_createDisplay(handleBuffer(want.hwnd), name, OBS.renderMain, false, ctx);
+    // renderAtBottom: the display is behind the page, so Studio's canvas handles get the mouse. The picture shows
+    // through the transparent window. Deselecting a layer clears item.selected, so OBS's box goes away with it.
+    osn.NodeObs.OBS_content_createDisplay(handleBuffer(want.hwnd), name, OBS.renderMain, true, ctx);
     st.displays.set(canvas, name);
     // OBS's own editing UI in the main preview: the selection box and handles around the selected layer, as in OBS.
     // The vertical picture's layers are edited in Studio, so its preview is just the picture.
@@ -833,8 +835,9 @@ function placePreview(canvas) {
 }
 
 /**
- * A picture in its Studio preview tile: a native child window over that part of Studio's window. canvas "vertical"
- * is the vertical picture's own canvas (its 9:16 tile); it shows once Studio has sent the vertical scene.
+ * A picture in its Studio preview tile: a native child window under that part of the page (renderAtBottom), so the
+ * page's handles receive the mouse and the picture shows through the transparent window. canvas "vertical" is the
+ * vertical picture's own canvas (its 9:16 tile); it shows once Studio has sent the vertical scene.
  */
 function preview({ hwnd, rect, show, canvas }) {
   const c = previewCanvas(canvas);

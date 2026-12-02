@@ -29,11 +29,14 @@ export function placeUpdateNotice(frame, size, previews, opt = {}) {
   const height = Math.max(1, Math.ceil(size.height));
   const titleH = cb.y - wb.y;
   const slot = Math.min(Math.max(0, titleH), band);
-  if (!frame.fullScreen && slot >= height && cb.width >= width + pad + margin) {
-    const y = Math.round(wb.y + Math.max(0, (slot - height) / 2));
-    if (y + height <= cb.y) {
-      return { x: Math.round(cb.x + cb.width - pad - width), y, width, height };
-    }
+  if (!frame.fullScreen && cb.width >= width + pad + margin) {
+    // A real title bar sits above the page. A transparent Windows window draws that strip inside the page
+    // (titleBarOverlay), so the same corner of it is the top of the content.
+    const y = slot >= height
+      ? Math.round(wb.y + Math.max(0, (slot - height) / 2))
+      : Math.round(cb.y + Math.max(0, (band - height) / 2));
+    const belowTitle = slot >= height ? y + height <= cb.y : y + height <= cb.y + band;
+    if (belowTitle) return { x: Math.round(cb.x + cb.width - pad - width), y, width, height };
   }
   const spots = [
     { x: cb.x + cb.width - width - margin, y: cb.y + margin },
