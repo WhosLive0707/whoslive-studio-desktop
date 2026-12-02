@@ -6,6 +6,7 @@
 import { app, BrowserWindow, screen, utilityProcess } from "electron";
 import fs from "node:fs";
 import path from "node:path";
+import { noteStream } from "./live.js";
 
 const DIST = __dirname;
 
@@ -27,14 +28,21 @@ export function engineAvailable() {
 const CALLS = { init: 60_000, devices: 20_000, setScene: 10_000, setVerticalScene: 10_000, setAudio: 5_000, preview: 5_000, startStream: 60_000, stopStream: 10_000, reconnectStream: 60_000 };
 
 export class EngineClient {
-  constructor({ version, log = () => void 0 }) {
+  constructor({ version, log = () => void 0, onLive = () => void 0, onPreview = () => void 0 }) {
     this.version = version;
     this.log = log;
+    this.onLive = onLive;
+    this.onPreview = onPreview;
     this.proc = null;
     this.ready = null;
     this.seq = 0;
     this.waiting = new Map();
     this.owner = null;
+    /** "main" / "vertical" -> that picture is streaming. */
+    this.streams = new Map();
+    this.streaming = false;
+    /** Where each preview tile is, in DIP from the window's content origin, so the update notice can miss it. */
+    this.tiles = new Map();
   }
 
   /** The Studio window that gets the engine's events (the last one that called it). */
@@ -78,7 +86,10 @@ export class EngineClient {
           return;
         }
         if (m?.event === "log") this.log(m.data?.stage ?? "engine", m.data?.level ?? "info", m.data?.msg ?? "");
-        else if (m?.event) this.send(m.event, m.data);
+        else if (m?.event) {
+          this.watchLive(m.event, m.data);
+          this.send(m.event, m.data);
+        }
       });
       proc.on("exit", (code) => {
         const crashed = this.proc === proc && !this.stopping;
@@ -91,6 +102,8 @@ export class EngineClient {
           w.reject(new Error("The engine stopped"));
         }
         this.waiting.clear();
+        this.clearLive();
+        this.dropTiles();
         if (!hello) reject(new Error(`The engine couldn't start (exit ${code})`));
         // Studio shows it and falls back; the next call starts a fresh engine.
         if (crashed) this.send("crashed", { code });
@@ -138,15 +151,68 @@ export class EngineClient {
   previewArgs(wc, { rect, show, canvas }) {
     const which = canvas === "vertical" ? "vertical" : "main";
     const bw = BrowserWindow.fromWebContents(wc);
-    if (!bw || !show || !rect) return { show: false, canvas: which };
-    const scale = screen.getDisplayMatching(bw.getBounds()).scaleFactor * wc.getZoomFactor();
+    if (!bw || !show || !rect) {
+      this.rememberTile(which, null);
+      return { show: false, canvas: which };
+    }
+    const zoom = wc.getZoomFactor();
+    const scale = screen.getDisplayMatching(bw.getBounds()).scaleFactor * zoom;
     const n = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+    this.rememberTile(which, {
+      x: n(rect.x) * zoom,
+      y: n(rect.y) * zoom,
+      width: Math.max(1, n(rect.width) * zoom),
+      height: Math.max(1, n(rect.height) * zoom),
+    });
     return {
       show: true,
       canvas: which,
       hwnd: bw.getNativeWindowHandle(),
       rect: { x: n(rect.x) * scale, y: n(rect.y) * scale, width: Math.max(1, n(rect.width) * scale), height: Math.max(1, n(rect.height) * scale) },
     };
+  }
+
+  /** Preview tiles in DIP, from the content origin. Empty when a picture's preview is hidden. */
+  previewRects() {
+    return [...this.tiles.values()];
+  }
+
+  rememberTile(which, rect) {
+    const prev = this.tiles.get(which) ?? null;
+    if (rect && prev && prev.x === rect.x && prev.y === rect.y && prev.width === rect.width && prev.height === rect.height) return;
+    if (!rect && !this.tiles.has(which)) return;
+    if (rect) this.tiles.set(which, rect);
+    else this.tiles.delete(which);
+    this.onPreview();
+  }
+
+  dropTiles() {
+    if (!this.tiles.size) return;
+    this.tiles.clear();
+    this.onPreview();
+  }
+
+  /** open / closed / stats from the engine. Either picture streaming counts as live. */
+  watchLive(event, data) {
+    if (event === "stats") this.noteLive(data?.canvas, data?.live);
+    else if (event === "open") this.noteLive(data?.canvas, true);
+    else if (event === "closed") this.noteLive(data?.canvas, false);
+  }
+
+  noteLive(canvas, live) {
+    const next = noteStream(this.streams, canvas, live);
+    this.streams = next.map;
+    if (next.streaming === this.streaming) return;
+    this.streaming = next.streaming;
+    this.onLive(this.streaming);
+  }
+
+  clearLive() {
+    if (!this.streaming && this.streams.size === 0) return;
+    this.streams = new Map();
+    const was = this.streaming;
+    this.streaming = false;
+    if (was) this.onLive(false);
   }
 
   /** Asks the engine to shut down (killed after `killAfterMs`); resolves once it has exited. */

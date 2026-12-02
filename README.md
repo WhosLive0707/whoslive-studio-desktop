@@ -2,7 +2,7 @@
 WhosLive Studio for Windows installer downloads
 Windows installer for WhosLive Studio. Download WhosLive-Studio-Setup.exe below, run it, and Studio installs and opens.
 
-New: the app updates itself. It checks for new versions, downloads them in the background and asks to restart (Help > Check for updates… does it now).
+New: the app updates itself. It checks for new versions and downloads them in the background. A notice in the title bar shows the download (`Downloading update vX.Y.Z… NN%`) and, when it is ready, Restart now or Later. Later still installs the update the next time you quit. Restart stays disabled while a stream is live. Help > Check for updates… checks now.
 
 Until the app is code-signed, Windows may show "Windows protected your PC". Click More info, then Run anyway.
 
