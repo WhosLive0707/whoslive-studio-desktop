@@ -57,14 +57,17 @@ if (hello?.trusted) {
     engine: hello.engine
       ? {
           version: 3,
+          /** preview(rect, show, "vertical") shows the vertical picture's own canvas in Studio's 9:16 tile. */
+          verticalPreview: true,
           start: () => engineCall("init"),
           devices: () => engineCall("devices"),
           setScene: (scene) => engineCall("setScene", scene),
           /** The vertical picture's scene on the engine's second canvas (null takes it away). */
           setVerticalScene: (scene) => engineCall("setVerticalScene", scene ?? { off: true }),
           setAudio: (map) => engineCall("setAudio", map),
-          /** rect: the preview tile in CSS pixels of this page; show false hides the native preview. */
-          preview: (rect, show = true) => engineCall("preview", { rect, show }),
+          /** rect: the preview tile in CSS pixels of this page; show false hides the native preview. canvas "vertical":
+           *  the vertical picture's own preview (its 9:16 tile), shown once its scene is set (setVerticalScene). */
+          preview: (rect, show = true, canvas = "main") => engineCall("preview", { rect, show, canvas: canvas === "vertical" ? "vertical" : "main" }),
           stream: {
             /** cfg.canvas: "vertical" streams the vertical picture (its own output); the main one otherwise. */
             start: (cfg) => engineCall("startStream", cfg),
