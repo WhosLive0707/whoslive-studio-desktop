@@ -15,6 +15,10 @@ if (hello?.trusted) {
   });
   const engineCall = (type, args) => ipcRenderer.invoke("engine:call", type, args);
   ipcRenderer.on("desktop:menu", (_e, action) => menuFn?.(action));
+  const signInFns = new Set();
+  ipcRenderer.on("desktop:signin-return", (_e, r) => {
+    for (const f of signInFns) f({ handoffId: r?.handoffId, grant: r?.grant });
+  });
   contextBridge.exposeInMainWorld("whosliveDesktop", {
     version: hello.version,
     platform: hello.platform,
@@ -45,6 +49,18 @@ if (hello?.trusted) {
       ipcRenderer.send("desktop:menu-items", Array.isArray(actions) ? actions.filter((a) => typeof a === "string") : []);
     },
     openExternal: (url) => ipcRenderer.send("desktop:open-external", url),
+    /** Google sign-in's hand-back: the browser returns the approval through this app's URL scheme, and onReturn gets
+     *  { handoffId, grant } for the page's own sign-in. null when the scheme couldn't be registered (use the code). */
+    signIn: hello.signIn
+      ? {
+          scheme: hello.signIn,
+          onReturn: (fn) => {
+            if (typeof fn !== "function") return () => void 0;
+            signInFns.add(fn);
+            return () => void signInFns.delete(fn);
+          }
+        }
+      : null,
     /** Screen shares the app remembers: next(key) right before getDisplayMedia() makes the app remember what's
      *  picked for that key (a capture's id); restore(key) gives { sourceId, audio } for getUserMedia's desktop
      *  capture (no picker) when that screen or window is still there, else null. */
@@ -57,14 +73,17 @@ if (hello?.trusted) {
     engine: hello.engine
       ? {
           version: 3,
+          /** preview(rect, show, "vertical") shows the vertical picture's own canvas in Studio's 9:16 tile. */
+          verticalPreview: true,
           start: () => engineCall("init"),
           devices: () => engineCall("devices"),
           setScene: (scene) => engineCall("setScene", scene),
           /** The vertical picture's scene on the engine's second canvas (null takes it away). */
           setVerticalScene: (scene) => engineCall("setVerticalScene", scene ?? { off: true }),
           setAudio: (map) => engineCall("setAudio", map),
-          /** rect: the preview tile in CSS pixels of this page; show false hides the native preview. */
-          preview: (rect, show = true) => engineCall("preview", { rect, show }),
+          /** rect: the preview tile in CSS pixels of this page; show false hides the native preview. canvas "vertical":
+           *  the vertical picture's own preview (its 9:16 tile), shown once its scene is set (setVerticalScene). */
+          preview: (rect, show = true, canvas = "main") => engineCall("preview", { rect, show, canvas: canvas === "vertical" ? "vertical" : "main" }),
           stream: {
             /** cfg.canvas: "vertical" streams the vertical picture (its own output); the main one otherwise. */
             start: (cfg) => engineCall("startStream", cfg),

@@ -37,6 +37,7 @@ Studio (web page in the app)  --whosliveDesktop.engine-->  app main process (src
 | `setScene(scene)` | Sends the whole active scene (debounce it). The engine only changes what changed. |
 | `setAudio({ [sourceId]: { volume, muted, monitor: "off"/"only"/"output", syncMs } })` | Mixer settings. |
 | `preview(rect, show)` | Shows OBS's preview over the tile. `rect` is in CSS pixels of the page. Hide it while menus or dialogs cover the tile. |
+| `preview(rect, show, "vertical")` | The vertical picture's own preview over Studio's 9:16 tile (`engine.verticalPreview`). It shows once `setVerticalScene` has made the vertical canvas, so Studio sends the vertical scene while that tile is open, not only while live. |
 | `stream.start({ url, kbps, audioKbps?, prefer?, width?, height? })` | `url` is the relay URL with a fresh token, minted as today. `prefer` is an encoder id. |
 | `stream.reconnect(url)` | After `closed`: a fresh token, the same as the browser path's reconnect. |
 | `stream.stop()` | Ends cleanly: the relay ends every platform, then `closed` with code 1000 arrives. |

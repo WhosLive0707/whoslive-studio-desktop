@@ -17,7 +17,7 @@ Var wlLeft
 ; of any still running.
 !macro wlStopInstalled
   ${GetProcessInfo} 0 $wlPid $1 $2 $3 $4
-  nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d = '$INSTDIR\'; $$me = $wlPid; for ($$i = 0; $$i -lt 30; $$i++) { $$p = @(Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$d, [StringComparison]::OrdinalIgnoreCase) -and $$_.ProcessId -ne $$me }); if ($$p.Count -eq 0) { exit 0 }; foreach ($$x in $$p) { Stop-Process -Id $$x.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 500 }; (($$p | ForEach-Object { $$_.Name }) | Sort-Object -Unique) -join ', '; exit 1"`
+  nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$d = '$INSTDIR\'; $$me = $wlPid; for ($$i = 0; $$i -lt 30; $$i++) { $$p = @(Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$d, [StringComparison]::OrdinalIgnoreCase) -and $$_.ProcessId -ne $$me }); if ($$p.Count -eq 0) { exit 0 }; foreach ($$x in $$p) { Stop-Process -Id $$x.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 500 }; (($$p | ForEach-Object { $$_.Name }) | Sort-Object -Unique) -join ', '; exit 1"`
   Pop $R0
   Pop $wlLeft
   ${if} $R0 == "error"
