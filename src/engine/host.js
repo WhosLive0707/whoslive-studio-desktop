@@ -77,8 +77,9 @@ const st = {
 export const PARK_MS = 5 * 60_000;
 export const PARK_MAX = 8;
 /** Kinds that are never parked: sound-only sources stay on their own channel anyway, overlay planes are cheap to
- *  reload but each one is a whole page drawing at 30 fps, and the vertical picture's program copies are scenes. */
-const NO_PARK = new Set(["overlay", "program", "program-blur", "mic", "speakers", "app-audio"]);
+ *  reload but each one is a whole page drawing at 30 fps, the vertical picture's program copies are scenes, and a
+ *  media file is cheap to reopen and would otherwise keep playing (looping) with nobody watching it. */
+const NO_PARK = new Set(["overlay", "program", "program-blur", "mic", "speakers", "app-audio", "media"]);
 
 const emit = (event, data) => parent.postMessage({ event, data });
 const log = (stage, level, msg) => emit("log", { stage, level, msg: String(msg).slice(0, 500) });
@@ -437,7 +438,10 @@ function createInput(osn, input) {
   }
 }
 
-/** A source no picture shows any more: out of the mix and meters, but alive for when a scene shows it again. */
+/** A source no picture shows any more: out of the mix and meters, but alive for when a scene shows it again.
+ *  Silenced while parked: OBS still hands a live source's sound to audio monitoring (the streamer's headphones) when no
+ *  scene shows it, so a parked browser page or capture card must never be heard. Muted and monitoring off; both are
+ *  put back exactly when it's shown again (unparkInput), and a source that never comes back is released silent. */
 function parkInput(id, plan) {
   const input = st.inputs.get(id);
   st.volmeters.get(id)?.destroy();
@@ -445,7 +449,19 @@ function parkInput(id, plan) {
   st.levels.delete(id);
   st.inputs.delete(id);
   st.parked.delete(id);
-  st.parked.set(id, { input, plan, at: Date.now() });
+  let was = null;
+  try {
+    was = { muted: input.muted, monitoringType: input.monitoringType };
+    input.muted = true;
+    input.monitoringType = OBS.monitor.off;
+  } catch (e) {
+    // Can't be silenced: don't keep it alive at all.
+    log("source", "error", `park ${plan.kind}: ${e?.message ?? e}`);
+    st.inputs.set(id, input);
+    removeInput(id);
+    return;
+  }
+  st.parked.set(id, { input, plan, at: Date.now(), was });
 }
 
 /** The same source coming back (same kind and OBS type): the parked input again, with any changed settings. */
@@ -468,6 +484,11 @@ function unparkInput(plan) {
       }
     }
     if (any) i.update(changed);
+    // Its sound as it was before parking, then the camera rule and the mixer (which may have changed meanwhile).
+    if (p.was) {
+      i.monitoringType = p.was.monitoringType;
+      i.muted = p.was.muted;
+    }
     if (plan.kind === "camera") i.muted = !plan.audio;
   } catch (e) {
     log("source", "error", `reuse ${plan.kind}: ${e?.message ?? e}`);
