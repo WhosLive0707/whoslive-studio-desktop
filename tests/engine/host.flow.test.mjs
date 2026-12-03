@@ -135,9 +135,20 @@ test("Studio drives OBS: scene, devices, mixer, preview, then a stream that reac
   log = h.osnLog();
   assert.ok(log.some((e) => e[0] === "release" && e[1] === "wl-game"));
   assert.ok(log.some((e) => e[0] === "input" && e[1] === "monitor_capture" && e[2] === "wl-game"));
-  assert.ok(log.some((e) => e[0] === "release" && e[1] === "wl-cam"));
+  // A source no scene shows any more is kept ready (parked), as OBS keeps a source that's in another scene: its
+  // layers go, the camera itself isn't released.
+  assert.ok(!log.some((e) => e[0] === "release" && e[1] === "wl-cam"));
   assert.ok(log.filter((e) => e[0] === "remove-item" && e[1] === "wl-cam").length >= 2);
   assert.equal(made(log).filter((e) => e[1] === "dshow_input").length, 1); // the camera was never recreated
+  // Switching back to a scene with the camera reuses it: no second camera input, no restart (no blink).
+  const back = scene(1400);
+  back.sources[0] = { id: "game", kind: "display", monitor: "\\\\?\\DISPLAY1" };
+  await h.call("setScene", back);
+  log = h.osnLog();
+  assert.equal(made(log).filter((e) => e[1] === "dshow_input").length, 1);
+  assert.ok(log.filter((e) => e[0] === "add-item" && e[1] === "wl-cam").length >= 3); // its layers are back
+  // And away again, so the rest of the flow runs without it.
+  await h.call("setScene", swapped);
 
   // Sound-only sources go on their own output channels (OBS only mixes what's on one), never the program's channel 0.
   log = h.osnLog();
@@ -316,4 +327,26 @@ test("the vertical picture: its own canvas and layers, the main picture's copies
   await h.call("setVerticalScene", vscene);
   log = h.osnLog();
   assert.equal(log.filter((e) => e[0] === "display" && e[1] === "wl-preview-vertical").length, 2);
+});
+
+test("switching scenes back and forth reuses every source: nothing is created or released again", { skip }, async (t) => {
+  const h = startHost();
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  const a = scene();
+  const b = { ...scene(), sources: scene().sources.filter((s) => s.id !== "game"), layers: scene().layers.filter((l) => l.source !== "game") };
+  b.sources = [...b.sources, { id: "page", kind: "browser", url: "https://example.com/widget", width: 800, height: 600 }];
+  b.layers = [...b.layers, { id: "L-page", source: "page", x: 0, y: 0, w: 800, h: 600 }];
+  await h.call("setScene", a);
+  await h.call("setScene", b);
+  const made = () => h.osnLog().filter((e) => e[0] === "input" && !e[2].startsWith("wl-enum-"));
+  const before = made().length;
+  for (let i = 0; i < 25; i++) {
+    await h.call("setScene", a);
+    await h.call("setScene", b);
+  }
+  assert.equal(made().length, before, "no source was created again");
+  const released = h.osnLog().filter((e) => e[0] === "release" && (e[1] === "wl-game" || e[1] === "wl-page"));
+  assert.equal(released.length, 0, "no source was torn down on a scene switch");
 });
