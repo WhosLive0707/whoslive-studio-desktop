@@ -67,7 +67,19 @@ const st = {
   previews: new Map(),
   failedEncoders: [],
   timers: [],
+  // Inputs a scene switch took out of every picture, kept alive (as OBS keeps a source that's in another scene) so
+  // switching back reuses them instead of tearing down and restarting cameras, game captures and browser pages.
+  // id -> { input, plan, at }. Released after PARK_MS unused, or oldest first past PARK_MAX (parkSweep).
+  parked: new Map(),
 };
+
+/** How long a source no scene shows stays ready, and how many are kept at most. */
+export const PARK_MS = 5 * 60_000;
+export const PARK_MAX = 8;
+/** Kinds that are never parked: sound-only sources stay on their own channel anyway, overlay planes are cheap to
+ *  reload but each one is a whole page drawing at 30 fps, the vertical picture's program copies are scenes, and a
+ *  media file is cheap to reopen and would otherwise keep playing (looping) with nobody watching it. */
+const NO_PARK = new Set(["overlay", "program", "program-blur", "mic", "speakers", "app-audio", "media"]);
 
 const emit = (event, data) => parent.postMessage({ event, data });
 const log = (stage, level, msg) => emit("log", { stage, level, msg: String(msg).slice(0, 500) });
@@ -107,6 +119,7 @@ function init({ dir, appData, version }) {
   st.timers.push(setInterval(soundTick, 33));
   st.timers.push(setInterval(sizeTick, 500));
   st.timers.push(setInterval(statsTick, 1000));
+  st.timers.push(setInterval(() => parkSweep(), 30_000));
   return { ready: true, encoders: osn.VideoEncoderFactory.types() };
 }
 
@@ -137,6 +150,7 @@ function shutdown() {
     for (const ch of st.channels.values()) osn.Global.setOutputSource(ch, null);
     dropVertical();
     for (const { item } of st.items.values()) item.remove();
+    for (const [id, p] of [...st.parked]) releaseParked(id, p);
     for (const [id, i] of st.inputs) if (!st.progs.has(id)) i.release();
     osn.Global.setOutputSource(0, null);
     st.transition?.release();
@@ -243,12 +257,17 @@ function syncInputs(before, after) {
   const gone = new Set([...d.removeInputs, ...recreated]);
   // Layers on a source that goes (or comes back as another kind) go first, everywhere.
   for (const items of allItems()) for (const [lid, it] of [...items]) if (gone.has(it.layer.source)) removeItemFrom(items, lid);
-  for (const id of d.removeInputs) removeInput(id);
+  for (const id of d.removeInputs) {
+    const plan = before.get(id);
+    if (plan && !NO_PARK.has(plan.kind) && st.inputs.has(id)) parkInput(id, plan);
+    else removeInput(id);
+  }
   for (const input of d.recreateInputs) {
     removeInput(input.id);
     createInput(osn, input);
   }
-  for (const input of d.createInputs) createInput(osn, input);
+  for (const input of d.createInputs) if (!unparkInput(input)) createInput(osn, input);
+  parkSweep();
   for (const u of d.updateInputs) {
     const i = st.inputs.get(u.id);
     if (!i) continue;
@@ -419,7 +438,100 @@ function createInput(osn, input) {
   }
 }
 
+/** A source no picture shows any more: out of the mix and meters, but alive for when a scene shows it again.
+ *  Silenced while parked: OBS still hands a live source's sound to audio monitoring (the streamer's headphones) when no
+ *  scene shows it, so a parked browser page or capture card must never be heard. Muted and monitoring off; both are
+ *  put back exactly when it's shown again (unparkInput), and a source that never comes back is released silent. */
+function parkInput(id, plan) {
+  const input = st.inputs.get(id);
+  st.volmeters.get(id)?.destroy();
+  st.volmeters.delete(id);
+  st.levels.delete(id);
+  st.inputs.delete(id);
+  st.parked.delete(id);
+  let was = null;
+  try {
+    was = { muted: input.muted, monitoringType: input.monitoringType };
+    input.muted = true;
+    input.monitoringType = OBS.monitor.off;
+  } catch (e) {
+    // Can't be silenced: don't keep it alive at all.
+    log("source", "error", `park ${plan.kind}: ${e?.message ?? e}`);
+    st.inputs.set(id, input);
+    removeInput(id);
+    return;
+  }
+  st.parked.set(id, { input, plan, at: Date.now(), was });
+}
+
+/** The same source coming back (same kind and OBS type): the parked input again, with any changed settings. */
+function unparkInput(plan) {
+  const p = st.parked.get(plan.id);
+  if (!p) return false;
+  st.parked.delete(plan.id);
+  if (p.plan.kind !== plan.kind || p.plan.obsId !== plan.obsId) {
+    releaseParked(plan.id, p);
+    return false;
+  }
+  const i = p.input;
+  try {
+    const changed = {};
+    let any = false;
+    for (const [k, v] of Object.entries(plan.settings ?? {})) {
+      if (JSON.stringify(p.plan.settings?.[k]) !== JSON.stringify(v)) {
+        changed[k] = v;
+        any = true;
+      }
+    }
+    if (any) i.update(changed);
+    // Its sound as it was before parking, then the camera rule and the mixer (which may have changed meanwhile).
+    if (p.was) {
+      i.monitoringType = p.was.monitoringType;
+      i.muted = p.was.muted;
+    }
+    if (plan.kind === "camera") i.muted = !plan.audio;
+  } catch (e) {
+    log("source", "error", `reuse ${plan.kind}: ${e?.message ?? e}`);
+    releaseParked(plan.id, p);
+    return false;
+  }
+  st.inputs.set(plan.id, i);
+  const mix = mixer.get(plan.id);
+  if (mix && (plan.kind !== "camera" || plan.audio)) applyMix(plan.id, i, mix);
+  try {
+    if (i.outputFlags & OBS.outputAudio) {
+      const v = st.osn.VolmeterFactory.create(OBS.faderIEC);
+      v.attach(i);
+      st.volmeters.set(plan.id, v);
+    }
+  } catch {
+    /* meter only */
+  }
+  return true;
+}
+
+function releaseParked(id, p = st.parked.get(id)) {
+  st.parked.delete(id);
+  if (!p) return;
+  dropVolume(id);
+  dropNoise(id);
+  st.sizes.delete(id);
+  try {
+    p.input.release();
+  } catch {
+    /* already gone */
+  }
+}
+
+/** Parked sources unused for PARK_MS go, and the oldest go first past PARK_MAX. */
+function parkSweep(now = Date.now()) {
+  for (const [id, p] of [...st.parked]) if (now - p.at > PARK_MS) releaseParked(id, p);
+  while (st.parked.size > PARK_MAX) releaseParked(st.parked.keys().next().value);
+}
+
 function removeInput(id) {
+  if (st.parked.has(id)) releaseParked(id);
+  dropNoise(id);
   st.volmeters.get(id)?.destroy();
   st.volmeters.delete(id);
   dropVolume(id);
@@ -472,6 +584,21 @@ function removeItemFrom(items, id, main = items === st.items) {
   }
   items.delete(id);
   if (main) {
+    // The layer's opacity filter goes with it (left on its source it keeps drawing, and stacks up every time the
+    // layer comes back).
+    const f = st.filters.get(id);
+    if (f) {
+      try {
+        it.input?.removeFilter(f);
+      } catch {
+        /* source gone */
+      }
+      try {
+        f.release();
+      } catch {
+        /* gone */
+      }
+    }
     st.filters.delete(id);
     st.factors.delete(id);
   }
@@ -757,6 +884,18 @@ function removeFromMix(id) {
     st.osn.Global.setOutputSource(ch, null);
   } catch {
     /* gone with OBS */
+  }
+}
+
+/** A removed source's noise filter (released, not left in the map). */
+function dropNoise(id) {
+  const n = noiseFilters.get(id);
+  if (!n) return;
+  noiseFilters.delete(id);
+  try {
+    n.filter.release();
+  } catch {
+    /* gone with its source */
   }
 }
 

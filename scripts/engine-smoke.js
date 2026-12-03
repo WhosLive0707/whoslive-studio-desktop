@@ -38,7 +38,14 @@ app.whenReady().then(async () => {
     const win = new BrowserWindow({ width: 1280, height: 800, show: true });
     await win.loadURL("about:blank");
     const events = [];
-    const client = new EngineClient({ version: "smoke", log: (s, l, m) => console.log(`engine ${l} ${s}: ${m}`) });
+    const engineErrors = [];
+    const client = new EngineClient({
+      version: "smoke",
+      log: (s, l, m) => {
+        if (l === "error") engineErrors.push(`${s}: ${m}`);
+        console.log(`engine ${l} ${s}: ${m}`);
+      },
+    });
     client.setOwner(win.webContents);
     win.webContents.send = (_ch, event, data) => events.push({ event, data });
     const t0 = Date.now();
@@ -119,6 +126,25 @@ app.whenReady().then(async () => {
     step(`overlay pixels: top-left ${at(48, 27)}, top-right ${at(144, 27)}`);
     if (!near(at(48, 27), [255, 0, 255])) return fail("the overlay page isn't in the picture");
     if (!near(at(144, 27), [0x18, 0xc2, 0xb4])) return fail("the overlay page isn't see-through");
+
+    // Scene switches on the real OBS: a source the next scene doesn't show is parked (kept alive, muted, off
+    // monitoring) and reused when a scene shows it again, 20 times over, with no engine or source error.
+    {
+      const base = { canvas: { width: 1920, height: 1080, fps: 30 } };
+      const a = { ...base, sources: [...sources, { id: "bg2", kind: "color", color: "#202020" }], layers: [...layers, { id: "L-bg2", source: "bg2", x: 0, y: 0, w: 480, h: 270 }] };
+      const b = { ...base, sources: sources.filter((x) => x.id !== "screen"), layers: layers.filter((x) => x.source !== "screen") };
+      await client.call("setAudio", { screen: { volume: 1, muted: false, monitor: "off" }, bg2: { volume: 1, muted: false, monitor: "off" } });
+      const before = engineErrors.length;
+      for (let i = 0; i < 20; i++) {
+        await client.call("setScene", a);
+        await client.call("setScene", b);
+      }
+      await client.call("setScene", { ...base, sources, layers });
+      const errs = engineErrors.slice(before);
+      if (errs.length) return fail(`scene switches: ${errs.join(" | ")}`);
+      if (events.some((e) => e.event === "source-error")) return fail(`source error: ${JSON.stringify(events.find((e) => e.event === "source-error").data)}`);
+      step("20 scene switches on the real engine: sources parked and reused, no errors");
+    }
 
     // The vertical picture on the engine's second canvas: the main picture (with its overlay) in the middle box,
     // the main picture blurred and dimmed behind it, streamed to its own relay link.

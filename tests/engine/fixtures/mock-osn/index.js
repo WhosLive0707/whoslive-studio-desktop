@@ -22,13 +22,27 @@ class Input {
     this.width = id === "dshow_input" ? 1280 : 1920;
     this.height = id === "dshow_input" ? 720 : 1080;
     this._volume = 1;
-    this.muted = false;
-    this.monitoringType = 0;
+    this._muted = false;
+    this._monitoring = 0;
     this.syncOffset = { sec: 0, nsec: 0 };
     this.filters = [];
     this.released = false;
     this.properties = { get: (p) => ({ details: { items: [{ name: `${id} first`, value: `${id}:${p}:1` }, { name: "none", value: "" }] } }) };
     log.push(["input", id, name]);
+  }
+  get muted() {
+    return this._muted;
+  }
+  set muted(v) {
+    this._muted = v;
+    log.push(["muted", this.name, v]);
+  }
+  get monitoringType() {
+    return this._monitoring;
+  }
+  set monitoringType(v) {
+    this._monitoring = v;
+    log.push(["monitoring", this.name, v]);
   }
   get volume() {
     return this._volume;
