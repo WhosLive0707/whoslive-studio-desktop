@@ -350,3 +350,74 @@ test("switching scenes back and forth reuses every source: nothing is created or
   const released = h.osnLog().filter((e) => e[0] === "release" && (e[1] === "wl-game" || e[1] === "wl-page"));
   assert.equal(released.length, 0, "no source was torn down on a scene switch");
 });
+
+test("a parked source is never heard: muted and off monitoring while no scene shows it, its sound back exactly when shown", { skip }, async (t) => {
+  const h = startHost();
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  const a = scene();
+  a.sources = [...a.sources, { id: "page", kind: "browser", url: "https://example.com/music", width: 800, height: 600 }, { id: "clip", kind: "media", file: "C:\\clips\\intro.mp4" }];
+  a.layers = [...a.layers, { id: "L-page", source: "page", x: 0, y: 0, w: 800, h: 600 }, { id: "L-clip", source: "clip", x: 0, y: 0, w: 640, h: 360 }];
+  const b = { ...scene(), sources: scene().sources.filter((s) => s.id !== "game"), layers: scene().layers.filter((l) => l.source !== "game") };
+  await h.call("setScene", a);
+  // The streamer hears the page in their headphones (monitor and output) at 70%.
+  await h.call("setAudio", { page: { volume: 0.7, muted: false, monitor: "output" } });
+  const last = (kind, name, from = 0) => h.osnLog().slice(from).filter((e) => e[0] === kind && e[1] === name).at(-1)?.[2];
+  assert.equal(last("monitoring", "wl-page"), 2);
+
+  // Scene B doesn't show the page: it's kept alive but silent (muted, monitoring off), and never on an output channel.
+  let mark = h.osnLog().length;
+  await h.call("setScene", b);
+  assert.equal(last("muted", "wl-page", mark), true, "parked page muted");
+  assert.equal(last("monitoring", "wl-page", mark), 0, "parked page off the headphones");
+  assert.ok(!h.osnLog().some((e) => e[0] === "output-source" && e[2] === "wl-page"));
+  assert.ok(!h.osnLog().some((e) => e[0] === "release" && e[1] === "wl-page"), "kept alive");
+  // A media file is never parked: it's released, so it can't keep looping with nobody watching.
+  assert.ok(h.osnLog().slice(mark).some((e) => e[0] === "release" && e[1] === "wl-clip"), "media released");
+  // Studio changes the page's mixer while it's parked: it must stay silent until shown.
+  mark = h.osnLog().length;
+  await h.call("setAudio", { page: { volume: 0.5, muted: false, monitor: "output" } });
+  assert.equal(last("muted", "wl-page", mark), undefined, "a mixer change doesn't unmute a parked source");
+  assert.equal(last("monitoring", "wl-page", mark), undefined);
+
+  // Back to A: the same page, with its sound exactly as the mixer says now (unmuted, monitored, 50%).
+  mark = h.osnLog().length;
+  await h.call("setScene", a);
+  assert.equal(last("muted", "wl-page", mark), false);
+  assert.equal(last("monitoring", "wl-page", mark), 2);
+  assert.deepEqual(h.osnLog().slice(mark).filter((e) => e[0] === "volume" && e[1] === "wl-page").at(-1), ["volume", "wl-page", 0.5]);
+  assert.equal(h.osnLog().filter((e) => e[0] === "input" && e[2] === "wl-page").length, 1, "the page was reused");
+
+  // A muted source stays muted when it comes back (parking never unmutes anything on its own).
+  await h.call("setAudio", { page: { volume: 0.5, muted: true, monitor: "off" } });
+  await h.call("setScene", b);
+  mark = h.osnLog().length;
+  await h.call("setScene", a);
+  assert.equal(last("muted", "wl-page", mark), true);
+  assert.equal(last("monitoring", "wl-page", mark), 0);
+
+  // The mic and desktop audio are never parked: dropped means released and off their channel, as before.
+  mark = h.osnLog().length;
+  await h.call("setScene", { ...a, sources: a.sources.filter((s) => s.id !== "mic") });
+  assert.ok(h.osnLog().slice(mark).some((e) => e[0] === "release" && e[1] === "wl-mic"));
+  assert.ok(h.osnLog().slice(mark).some((e) => e[0] === "output-source" && e[1] > 0 && e[2] === null));
+});
+
+test("a webcam with its mic off stays muted when it comes back from parking", { skip }, async (t) => {
+  const h = startHost();
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  const a = scene();
+  const cam = a.sources.find((s) => s.id === "cam");
+  assert.ok(cam, "the test scene has a camera");
+  assert.notEqual(cam.audio, true);
+  const b = { ...a, sources: a.sources.filter((s) => s.id !== "cam"), layers: a.layers.filter((l) => l.source !== "cam") };
+  await h.call("setScene", a);
+  await h.call("setScene", b);
+  const mark = h.osnLog().length;
+  await h.call("setScene", a);
+  const muted = h.osnLog().slice(mark).filter((e) => e[0] === "muted" && e[1] === "wl-cam").at(-1);
+  assert.deepEqual(muted, ["muted", "wl-cam", true]);
+});
