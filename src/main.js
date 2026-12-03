@@ -271,6 +271,7 @@ function setUpBridge() {
     shortcuts.delete(accel);
     return true;
   });
+  ipcMain.handle("desktop:memory", (e) => (sender(e), memoryReport()));
   ipcMain.handle("obs:list", (e) => (sender(e), obs.collections()));
   ipcMain.handle("obs:read", async (e, file2) => {
     sender(e);
@@ -309,6 +310,47 @@ function setUpBridge() {
 function showProblem(code, url) {
   if (!win || win.isDestroyed()) return;
   void win.loadFile(PAGE("offline.html"), { query: { url, code: String(code) } });
+}
+let lastGone = 0;
+/** Studio's address with why its page went (gone=reason&code=exit code), read once by Studio for its crash count. */
+function withGone(url, d) {
+  try {
+    const u = new URL(url);
+    u.searchParams.set("gone", String(d?.reason ?? "unknown").slice(0, 32));
+    if (Number.isFinite(d?.exitCode)) u.searchParams.set("code", String(d.exitCode));
+    return u.toString();
+  } catch {
+    return url;
+  }
+}
+/** Memory of the app's own processes, and on Windows of OBS's (obs64) and its browser pages, in MB. */
+async function memoryReport() {
+  const procs = app.getAppMetrics().map((m) => ({
+    type: m.type,
+    name: m.name ?? m.serviceName ?? null,
+    mb: Math.round((m.memory?.privateBytes ?? m.memory?.workingSetSize ?? 0) / 1024),
+    cpu: Math.round((m.cpu?.percentCPUUsage ?? 0) * 10) / 10
+  }));
+  const obs = { obs64: 0, browserPages: 0, browserPageCount: 0 };
+  if (process.platform === "win32") {
+    try {
+      const { execFile } = await import("node:child_process");
+      const out = await new Promise((res) => execFile("tasklist", ["/FO", "CSV", "/NH"], { windowsHide: true, timeout: 4000 }, (_e, so) => res(String(so ?? ""))));
+      for (const line of out.split(/\r?\n/)) {
+        const cols = line.split('","').map((c) => c.replace(/^"|"$/g, ""));
+        const name = (cols[0] ?? "").toLowerCase();
+        const kb = Number((cols[4] ?? "").replace(/[^0-9]/g, "")) || 0;
+        if (name === "obs64.exe") obs.obs64 += Math.round(kb / 1024);
+        else if (name === "obs-browser-page.exe") {
+          obs.browserPages += Math.round(kb / 1024);
+          obs.browserPageCount++;
+        }
+      }
+    } catch {
+      /* not available */
+    }
+  }
+  return { procs, obs, totalMb: procs.reduce((a, p) => a + p.mb, 0) + obs.obs64 + obs.browserPages };
 }
 function watch(wc) {
   wc.setWindowOpenHandler(({ url }) => {
@@ -390,16 +432,22 @@ function createWindow() {
   });
   wc.on("render-process-gone", (_e, d) => {
     if (d.reason === "clean-exit") return;
-    const r = dialog.showMessageBoxSync(win, {
+    // Never a blocking dialog here: showMessageBoxSync froze the whole app (and with it the engine's calls) until
+    // someone answered. Studio comes straight back on its own; it learns why from the address, so the crash is
+    // counted (reason: "oom", "crashed", "killed"...). Only a second crash within two minutes asks what to do.
+    const now = Date.now();
+    const again = now - lastGone < 120_000;
+    lastGone = now;
+    const back = () => void win?.loadURL(withGone(studioUrl(), d)).catch(() => void 0);
+    if (!again) return back();
+    void dialog.showMessageBox(win, {
       type: "error",
       buttons: ["Reload Studio", "Quit"],
       defaultId: 0,
       title: "WhosLive Studio",
-      message: "Studio stopped unexpectedly",
-      detail: `(${d.reason})`
-    });
-    if (r === 0) void win?.loadURL(studioUrl());
-    else app.quit();
+      message: "Studio stopped again",
+      detail: `(${d.reason}) Your stream engine keeps running while Studio reloads.`
+    }).then(({ response }) => (response === 0 ? back() : app.quit()));
   });
   win.on("close", () => {
     if (!win) return;

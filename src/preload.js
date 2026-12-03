@@ -49,6 +49,8 @@ if (hello?.trusted) {
       ipcRenderer.send("desktop:menu-items", Array.isArray(actions) ? actions.filter((a) => typeof a === "string") : []);
     },
     openExternal: (url) => ipcRenderer.send("desktop:open-external", url),
+    /** Memory (MB) of the app's processes and, on Windows, OBS's and its browser pages: Studio's resource samples. */
+    memory: () => ipcRenderer.invoke("desktop:memory"),
     /** Google sign-in's hand-back: the browser returns the approval through this app's URL scheme, and onReturn gets
      *  { handoffId, grant } for the page's own sign-in. null when the scheme couldn't be registered (use the code). */
     signIn: hello.signIn
