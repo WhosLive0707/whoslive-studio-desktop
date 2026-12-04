@@ -176,6 +176,8 @@ Game capture and browser sources are not kept warm across a scene change: they a
 
 `whosliveDesktop.engine.version` stays **3**. The web already treats `version >= 4` together with `pictures: true` as per-platform renditions, which this build does not advertise. Gate the behaviour below on `engine.capabilities`. When a flag is missing, keep sending scenes exactly as today: images and GIFs inside overlay planes, videos and phone cameras as overlay WebRTC tracks, cameras with effects on the overlay path. This build still accepts those scenes.
 
+Stored scenes and overlays do not change, and a creator does not re-add a layer. The same scene document is what every desktop build receives. A newer desktop may draw a layer with an OBS source instead of the overlay page, and only when this build's `engine.capabilities` includes that flag. An older build does not advertise the flag, so the page keeps today's overlay planes. A layer with no native equivalent, or one OBS cannot draw the same way (fonts, animation, chroma, masks), stays on the overlay path. The picture on the stream has to match. The rules and how to check them on beta are in `docs/benchmark.md`. The web's render adapter does not read these flags yet, so a stream today is still the overlay path even though this build advertises them.
+
 ```js
 engine.capabilities = {
   nativeImages: true,    // static images and GIFs as OBS image sources

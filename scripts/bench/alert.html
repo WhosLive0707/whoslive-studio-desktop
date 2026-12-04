@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>bench alert</title>
+<style>html,body{margin:0;background:transparent;overflow:hidden}</style>
+<canvas id="c" width="1280" height="240"></canvas>
+<script>
+const c = document.getElementById("c");
+const g = c.getContext("2d");
+let next = performance.now() + 1500;
+function frame(t) {
+  requestAnimationFrame(frame);
+  if (t > next) next = t + 12000;
+  const on = t > next - 4000 && t < next;
+  g.clearRect(0, 0, c.width, c.height);
+  if (!on) return;
+  const u = 1 - (next - t) / 4000;
+  const x = 24 + (u < 0.15 ? (u / 0.15) * 36 : 36);
+  g.fillStyle = "#6d28d9";
+  g.fillRect(x, 40, 640, 140);
+  g.fillStyle = "#fff";
+  g.font = "bold 42px Segoe UI, sans-serif";
+  g.fillText("New follow", x + 28, 125);
+}
+requestAnimationFrame(frame);
+</script>

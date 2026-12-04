@@ -1,0 +1,49 @@
+name: bench
+
+# Relative cost of Studio's engine against OBS and Streamlabs. Started by hand. Never publishes,
+# never deploys, and does not run on push to main or develop.
+on:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Measured seconds per app, after a 20s warmup
+        default: "180"
+        required: false
+      encoder:
+        description: x264 or nvenc
+        default: x264
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Check the harness
+        run: node --test tests/bench/rtmp.test.mjs tests/bench/summary.test.mjs
+      - name: Run the benchmark
+        env:
+          BENCH_SECONDS: ${{ inputs.seconds }}
+          BENCH_ENCODER: ${{ inputs.encoder }}
+        run: node scripts/bench/run.mjs --seconds "$BENCH_SECONDS" --encoder "$BENCH_ENCODER"
+      - name: Summary
+        if: always()
+        run: cat bench-out/summary.md || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-results
+          path: bench-out
+          retention-days: 14
