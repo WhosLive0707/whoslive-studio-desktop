@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { BrowserSources } from "./browserSources.js";
 import { captureKeyOk, findAgain, rememberPick } from "./captureMemory.js";
 import { CHANNEL, OFFICIAL } from "./channel.js";
+import { closeConfirmed, closeDecision, LIVE_CLOSE_DIALOG } from "./closeGuard.js";
 import { EngineClient, engineAvailable } from "./engine/client.js";
 import { OverlayFeed } from "./engine/overlayFeed.js";
 import { memoryReportOf, parseObsProcessCsv, scopedObsMemory } from "./obsMemory.js";
@@ -42,6 +43,12 @@ const isTrusted = (url) => {
   return !!o && trusted.has(o);
 };
 let win = null;
+/** The streamer already chose to end the live stream, so the close and the quit after it are not asked again. */
+let closeOk = false;
+/** A live-close dialog is already up. Another close or quit must not stack a second one. */
+let asking = false;
+/** Windows is shutting down, restarting, or logging off. A dialog here would hang the session. */
+let sessionEnding = false;
 let updates = null;
 /** Title-bar update notice. Not part of the page and not an OBS source. */
 let banner = null;
@@ -470,7 +477,27 @@ function createWindow() {
       detail: `(${d.reason}) Your stream engine keeps running while Studio reloads.`
     }).then(({ response }) => (response === 0 ? back() : app.quit()));
   });
-  win.on("close", () => {
+  // Shutdown and logoff emit session-end and then kill the process. Never prevent that, or the session hangs.
+  win.on("session-end", () => {
+    sessionEnding = true;
+  });
+  win.on("close", (e) => {
+    if (!sessionEnding && closeDecision({ live: !!engine?.streaming, confirmed: closeOk, restarting: !!updates?.restarting }) === "ask") {
+      e.preventDefault();
+      if (asking || !win || win.isDestroyed()) return;
+      asking = true;
+      if (win.isMinimized()) win.restore();
+      win.focus();
+      void dialog.showMessageBox(win, LIVE_CLOSE_DIALOG).then(({ response }) => {
+        asking = false;
+        if (!closeConfirmed(response) || !win || win.isDestroyed()) return;
+        closeOk = true;
+        win.close();
+      }).catch(() => {
+        asking = false;
+      });
+      return;
+    }
     if (!win) return;
     settings.maximized = win.isMaximized();
     settings.bounds = win.getNormalBounds();
@@ -665,7 +692,27 @@ const ENGINE_QUIT_MS = 4000;
 /** The engine gone, or 2 s past its kill: quitting never hangs on it. */
 const engineGone = () => engine?.proc ? Promise.race([engine.stop(ENGINE_QUIT_MS), new Promise((r) => setTimeout(r, ENGINE_QUIT_MS + 2000))]) : Promise.resolve();
 let engineDown = false;
+// Quit from the menu, Cmd/Ctrl+Q, or app.quit() (a tray Quit included) arrives here. While live, ask the same
+// question as the window's close button. Shutdown and logoff do not emit before-quit; session-end allows those.
 app.on("before-quit", (e) => {
+  if (!sessionEnding && closeDecision({ live: !!engine?.streaming, confirmed: closeOk, restarting: !!updates?.restarting }) === "ask") {
+    e.preventDefault();
+    if (asking) return;
+    asking = true;
+    const parent = win && !win.isDestroyed() ? win : null;
+    if (parent?.isMinimized()) parent.restore();
+    parent?.focus();
+    const pending = parent ? dialog.showMessageBox(parent, LIVE_CLOSE_DIALOG) : dialog.showMessageBox(LIVE_CLOSE_DIALOG);
+    void pending.then(({ response }) => {
+      asking = false;
+      if (!closeConfirmed(response)) return;
+      closeOk = true;
+      app.quit();
+    }).catch(() => {
+      asking = false;
+    });
+    return;
+  }
   if (engineDown || !engine?.proc) return;
   e.preventDefault();
   engineDown = true;
