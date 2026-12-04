@@ -48,14 +48,21 @@ const c = document.getElementById('c').getContext('2d'); let t = 0;
   if (t % 30 === 0) document.getElementById('d').textContent = 'New follower #' + t; requestAnimationFrame(f); })();
 </script></body></html>`;
 
-/** obs64 / obs-browser-page / this app's processes: MB of private memory and CPU seconds, from PowerShell. */
+/** obs64 / obs-browser-page: private MB and CPU seconds per process, from Win32_Process (what the app's memory report uses). */
 function osProcs() {
-  const ps = "Get-Process obs64,obs-browser-page,electron -ErrorAction SilentlyContinue | Select-Object Name,Id,PrivateMemorySize64,CPU | ConvertTo-Json -Compress";
+  const ps = "Get-CimInstance Win32_Process -Filter \"Name = 'obs64.exe' OR Name = 'obs-browser-page.exe'\" | Select-Object Name,ProcessId,PrivatePageCount,WorkingSetSize,KernelModeTime,UserModeTime | ConvertTo-Csv -NoTypeInformation";
   try {
-    const out = execFileSync("powershell", ["-NoProfile", "-Command", ps], { encoding: "utf8", timeout: 20000 }).trim();
-    const list = out ? JSON.parse(out) : [];
-    return Array.isArray(list) ? list : [list];
-  } catch {
+    const out = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", timeout: 20000, windowsHide: true });
+    const rows = [];
+    for (const line of out.split(/\r?\n/).slice(1)) {
+      if (!line.trim()) continue;
+      const c = line.split('","').map((x) => x.replace(/^"|"$/g, ""));
+      const name = (c[0] || "").toLowerCase().replace(/\.exe$/, "");
+      rows.push({ Name: name, Id: Number(c[1]), PrivateMemorySize64: Number(c[2]) || Number(c[3]) || 0, CPU: ((Number(c[4]) || 0) + (Number(c[5]) || 0)) / 1e7 });
+    }
+    return rows;
+  } catch (e) {
+    console.log(`soak: process listing failed: ${e?.message ?? e}`);
     return [];
   }
 }
@@ -190,6 +197,7 @@ app.whenReady().then(async () => {
     step(`avg CPU (share of all cores): obs64 ${cpuPct("obsCpuS")}%, browser pages ${cpuPct("pagesCpuS")}%`);
 
     const problems = [];
+    if (!samples.some((x) => x.obsMb > 0)) problems.push("couldn't read obs64's memory (the soak would be blind)");
     if (growth.obsMb > MAX_OBS_GROWTH_MB) problems.push(`obs64 grew ${growth.obsMb} MB after warmup`);
     if (growth.pagesMb > MAX_PAGE_GROWTH_MB) problems.push(`browser pages grew ${growth.pagesMb} MB after warmup`);
     if (growth.appMb > MAX_APP_GROWTH_MB) problems.push(`app grew ${growth.appMb} MB after warmup`);
