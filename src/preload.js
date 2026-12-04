@@ -75,6 +75,17 @@ if (hello?.trusted) {
     engine: hello.engine
       ? {
           version: 3,
+          /** What this build can do beyond version 3. The web keeps today's scenes when a flag is absent.
+           *  version stays 3: the web already uses version >= 4 with `pictures: true` for per-platform renditions.
+           *  The contract for each flag is in docs/native-engine.md, "Engine capabilities". */
+          capabilities: {
+            nativeImages: true,
+            nativeMedia: true,
+            chromaKey: true,
+            circleMask: true,
+            maxOverlayPlanes: 2,
+            overlayIdleFps: true,
+          },
           /** preview(rect, show, "vertical") shows the vertical picture's own canvas in Studio's 9:16 tile. */
           verticalPreview: true,
           start: () => engineCall("init"),

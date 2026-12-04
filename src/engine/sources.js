@@ -14,6 +14,28 @@ const ID = /^[A-Za-z0-9_-]{1,64}$/;
 const httpUrl = (u) => /^https:\/\/[^\s]+$/i.test(u) || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(u);
 const winPath = (p) => /^[A-Za-z]:\\[^<>"|?*]+$/.test(p) || /^\\\\[^<>"|?*]+$/.test(p);
 
+/** OBS chroma key (0xRRGGBB) and mask, on a camera, image or video file. A bad value is left off, the source still loads. */
+function effectFilters(src) {
+  if (src.kind !== "camera" && src.kind !== "image" && src.kind !== "media") return undefined;
+  const filters = [];
+  const c = src.chroma;
+  if (c && typeof c === "object") {
+    const hex = str(c.color, 7);
+    if (/^#[0-9a-f]{6}$/i.test(hex)) {
+      filters.push({
+        name: "chroma",
+        obsId: "chroma_key_filter_v2",
+        settings: { key_color_type: 3, key_color: parseInt(hex.slice(1), 16), similarity: int(c.similarity, 1, 1000, 400), smoothness: int(c.smoothness, 1, 1000, 80), spill: int(c.spill, 1, 1000, 100) },
+      });
+    }
+  }
+  if (src.mask === "circle") filters.push({ name: "mask", obsId: "mask_filter", shape: "circle", settings: { type: 0, stretch: true } });
+  else if (src.mask && typeof src.mask === "object" && winPath(str(src.mask.file, 1024))) {
+    filters.push({ name: "mask", obsId: "mask_filter", settings: { type: 0, stretch: bool(src.mask.stretch, true), image: str(src.mask.file, 1024) } });
+  }
+  return filters.length ? filters : undefined;
+}
+
 /** OBS's capture methods: Windows Graphics Capture is what OBS picks for windows and monitors on Windows 10 2004+. */
 export const METHOD = { auto: 0, dxgi: 1, wgc: 2 };
 
@@ -50,7 +72,8 @@ export function toInput(src, canvas = { width: 1920, height: 1080 }) {
   const kind = str(src.kind, 20);
   const obsId = KINDS[kind];
   if (!obsId) return null;
-  const s = (settings) => ({ id, kind, obsId, settings, ...(kind === "camera" ? { audio: bool(src.audio, false) } : {}) });
+  const filters = effectFilters({ ...src, kind });
+  const s = (settings) => ({ id, kind, obsId, settings, ...(kind === "camera" ? { audio: bool(src.audio, false) } : {}), ...(filters ? { filters } : {}) });
   switch (kind) {
     case "display": {
       const monitor = str(src.monitor);
@@ -123,7 +146,8 @@ export function toInput(src, canvas = { width: 1920, height: 1080 }) {
         width: full ? canvas.width : int(src.width, 16, 7680, 1920),
         height: full ? canvas.height : int(src.height, 16, 4320, 1080),
         fps_custom: true,
-        fps: int(src.fps, 1, 60, full ? 60 : 30),
+        // Overlays draw at 30 (chat, alerts, text). Sampling the page faster only duplicates frames.
+        fps: int(src.fps, 1, 60, 30),
         // Transparent page background, like a StreamElements overlay in OBS.
         css: full ? "body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }" : str(src.css, 4000),
         shutdown: false,

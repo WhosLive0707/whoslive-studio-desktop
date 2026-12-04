@@ -7,6 +7,7 @@ import { captureKeyOk, findAgain, rememberPick } from "./captureMemory.js";
 import { CHANNEL, OFFICIAL } from "./channel.js";
 import { EngineClient, engineAvailable } from "./engine/client.js";
 import { OverlayFeed } from "./engine/overlayFeed.js";
+import { parseObsProcessCsv, scopedObsMemory } from "./obsMemory.js";
 import { AUTOPLAY_FREE, UA_FALLBACK } from "./names.js";
 import { ObsReader } from "./obs.js";
 import { kindOf, pickCaptureSource } from "./picker.js";
@@ -59,7 +60,14 @@ let overlayFeed = null;
 let overlayStudio = null;
 const useOverlayFeed = () => overlayFeed ??= new OverlayFeed({
   log: (stage, level, msg) => { if (level === "error") console.error(`[engine] ${stage}: ${msg}`); },
-  onPage: (m) => { if (overlayStudio && !overlayStudio.isDestroyed()) overlayStudio.send("engine:event", "overlay", m); }
+  onPage: (m) => {
+    // The overlay page's own pace. Studio doesn't need it; an older page never sends it.
+    if (m?.type === "pace") {
+      if (engine?.proc) void engine.call("setOverlayPace", { page: m.page, fps: m.fps }).catch(() => undefined);
+      return;
+    }
+    if (overlayStudio && !overlayStudio.isDestroyed()) overlayStudio.send("engine:event", "overlay", m);
+  }
 });
 let pendingAudio = null;
 /** The next screen share's picker is for this capture of Studio's: what's picked is remembered (capture.next). */
@@ -323,31 +331,26 @@ function withGone(url, d) {
     return url;
   }
 }
-/** Memory of the app's own processes, and on Windows of OBS's (obs64) and its browser pages, in MB. */
+/** Memory of the app's own processes, and on Windows of the OBS this app started (not another OBS the creator has open). */
 async function memoryReport() {
-  const procs = app.getAppMetrics().map((m) => ({
+  const metrics = app.getAppMetrics();
+  const procs = metrics.map((m) => ({
     type: m.type,
     name: m.name ?? m.serviceName ?? null,
     mb: Math.round((m.memory?.privateBytes ?? m.memory?.workingSetSize ?? 0) / 1024),
     cpu: Math.round((m.cpu?.percentCPUUsage ?? 0) * 10) / 10
   }));
-  const obs = { obs64: 0, browserPages: 0, browserPageCount: 0 };
+  const roots = metrics.map((m) => m.pid);
+  if (engine?.proc?.pid) roots.push(engine.proc.pid);
+  let obs = { obs64: 0, browserPages: 0, browserPageCount: 0 };
   if (process.platform === "win32") {
     try {
       const { execFile } = await import("node:child_process");
-      const out = await new Promise((res) => execFile("tasklist", ["/FO", "CSV", "/NH"], { windowsHide: true, timeout: 4000 }, (_e, so) => res(String(so ?? ""))));
-      for (const line of out.split(/\r?\n/)) {
-        const cols = line.split('","').map((c) => c.replace(/^"|"$/g, ""));
-        const name = (cols[0] ?? "").toLowerCase();
-        const kb = Number((cols[4] ?? "").replace(/[^0-9]/g, "")) || 0;
-        if (name === "obs64.exe") obs.obs64 += Math.round(kb / 1024);
-        else if (name === "obs-browser-page.exe") {
-          obs.browserPages += Math.round(kb / 1024);
-          obs.browserPageCount++;
-        }
-      }
+      const script = "Get-CimInstance Win32_Process -Filter \"Name = 'obs64.exe' OR Name = 'obs-browser-page.exe'\" | Select-Object Name,ProcessId,ParentProcessId,WorkingSetSize | ConvertTo-Csv -NoTypeInformation";
+      const out = await new Promise((res, rej) => execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { windowsHide: true, timeout: 4000 }, (err, so) => (err ? rej(err) : res(String(so ?? "")))));
+      obs = scopedObsMemory(parseObsProcessCsv(out), roots);
     } catch {
-      /* not available */
+      /* not available: report the app's own processes only, never every obs64 on the PC */
     }
   }
   return { procs, obs, totalMb: procs.reduce((a, p) => a + p.mb, 0) + obs.obs64 + obs.browserPages };

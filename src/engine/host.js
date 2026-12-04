@@ -5,11 +5,13 @@
 // in a capture driver or encoder takes down the engine, never Studio's window: client.js restarts it.
 //
 // Messages in: { id, type, args } (see HANDLERS). Replies: { id, ok, result | error }. Events out: { event, data }.
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { encoderInfo, encoderSettings, pickEncoder } from "./encoders.js";
 import { itemTransform, levelToFactor, sameTransform, smoothFactor } from "./layout.js";
+import { circlePng } from "./maskImage.js";
+import { materializeSource, winMediaDir } from "./mediaFiles.js";
 import { diffScene, emptyDiff, planScene } from "./scene.js";
 import { RelayLink } from "./relay.js";
 import { AUDIO_ONLY } from "./sources.js";
@@ -71,15 +73,25 @@ const st = {
   // switching back reuses them instead of tearing down and restarting cameras, game captures and browser pages.
   // id -> { input, plan, at }. Released after PARK_MS unused, or oldest first past PARK_MAX (parkSweep).
   parked: new Map(),
+  // Chroma key / mask we added, so a later scene can take them off without touching the opacity or gain filters.
+  sourceFilters: new Map(),
+  filterKey: new Map(),
+  // Overlay page id ("m0", "v1") -> fps the page asked for while it is or isn't animating. Not written into the plan,
+  // so a scene update that still says 30 doesn't undo an idle page.
+  pace: new Map(),
+  appData: "",
+  mediaDir: "",
+  circleMask: "",
 };
 
-/** How long a source no scene shows stays ready, and how many are kept at most. */
-export const PARK_MS = 5 * 60_000;
-export const PARK_MAX = 8;
-/** Kinds that are never parked: sound-only sources stay on their own channel anyway, overlay planes are cheap to
- *  reload but each one is a whole page drawing at 30 fps, the vertical picture's program copies are scenes, and a
- *  media file is cheap to reopen and would otherwise keep playing (looping) with nobody watching it. */
-const NO_PARK = new Set(["overlay", "program", "program-blur", "mic", "speakers", "app-audio", "media"]);
+/** How long a source no scene shows stays ready, and how many are kept at most. Game capture and browser pages are
+ *  not parked at all: a hooked game and a Chromium page are the memory that stacked up across scene switches. */
+export const PARK_MS = 60_000;
+export const PARK_MAX = 2;
+/** Kinds that are never parked. Game capture holds a hook in the game; a browser source is a whole Chromium page
+ *  (an overlay plane draws at 30 fps until it says it's idle). Sound-only sources stay on their own channel. The
+ *  vertical picture's program copies are scenes. A media file is cheap to reopen and would keep looping unwatched. */
+const NO_PARK = new Set(["overlay", "program", "program-blur", "mic", "speakers", "app-audio", "media", "game", "browser"]);
 
 const emit = (event, data) => parent.postMessage({ event, data });
 const log = (stage, level, msg) => emit("log", { stage, level, msg: String(msg).slice(0, 500) });
@@ -91,6 +103,8 @@ const fromObsName = (n) => (typeof n === "string" && n.startsWith("wl-") ? n.sli
 function init({ dir, appData, version }) {
   if (st.osn) return { ready: true, encoders: st.osn.VideoEncoderFactory.types() };
   st.dir = dir;
+  st.appData = typeof appData === "string" ? appData : "";
+  st.mediaDir = winMediaDir(st.appData);
   const osn = req(path.join(dir, "index.js"));
   osn.IPC.host(`whoslive-engine-${process.pid}-${Date.now()}`);
   osn.NodeObs.SetWorkingDirectory(dir);
@@ -105,6 +119,14 @@ function init({ dir, appData, version }) {
     throw new Error(initError(code));
   }
   st.osn = osn;
+  // CEF paints browser sources (overlay pages included) on the GPU. OBS reads this before the first browser source
+  // starts; without it every overlay page is software-rendered on top of the encode.
+  try {
+    osn.NodeObs.SetBrowserAcceleration(true);
+    log("browser", "info", "hardware acceleration on");
+  } catch (e) {
+    log("browser", "error", `hardware acceleration: ${e?.message ?? e}`);
+  }
   osn.NodeObs.RegisterVolmeterCallback(onLevels);
   // obs-studio-node only polls the meters from the worker that RegisterSourceCallback starts: without it no levels ever
   // arrive (every meter in Studio stays empty and Scale to sound never moves).
@@ -273,6 +295,9 @@ function syncInputs(before, after) {
     if (!i) continue;
     if (Object.keys(u.settings).length) i.update(u.settings);
     if (u.audio !== undefined && after.get(u.id)?.kind === "camera") i.muted = !u.audio;
+    if (u.filters) applyFilters(u.id, i, u.filters);
+    const plan = after.get(u.id);
+    if (plan?.kind === "overlay") reapplyPace(plan, i);
   }
   return !emptyDiff({ ...d, canvasChanged: false });
 }
@@ -322,7 +347,7 @@ function syncPrograms() {
 }
 
 function setScene(scene) {
-  const next = planScene(scene);
+  const next = planScene(prepareScene(scene));
   const canvasChanged = !st.plan || st.plan.canvas.width !== next.canvas.width || st.plan.canvas.height !== next.canvas.height || st.plan.canvas.fps !== next.canvas.fps;
   if (canvasChanged) {
     // A live stream keeps the picture it started with (the platforms need one resolution).
@@ -349,7 +374,7 @@ function setVerticalScene(scene) {
     syncInputs(before, wanted(st.plan, null));
     return { changed: true };
   }
-  const next = planScene(scene);
+  const next = planScene(prepareScene(scene));
   if (!st.vctx) {
     st.vctx = osn.VideoFactory.create();
     setCanvasOf(st.vctx, next.canvas);
@@ -432,6 +457,8 @@ function createInput(osn, input) {
       v.attach(i);
       st.volmeters.set(input.id, v);
     }
+    if (input.filters) applyFilters(input.id, i, input.filters);
+    if (input.kind === "overlay") reapplyPace(input, i);
   } catch (e) {
     log("source", "error", `${input.kind}: ${e?.message ?? e}`);
     emit("source-error", { id: input.id, kind: input.kind, message: "This source couldn't start in the engine." });
@@ -490,6 +517,7 @@ function unparkInput(plan) {
       i.muted = p.was.muted;
     }
     if (plan.kind === "camera") i.muted = !plan.audio;
+    if (JSON.stringify(p.plan.filters ?? []) !== JSON.stringify(plan.filters ?? [])) applyFilters(plan.id, i, plan.filters ?? []);
   } catch (e) {
     log("source", "error", `reuse ${plan.kind}: ${e?.message ?? e}`);
     releaseParked(plan.id, p);
@@ -513,6 +541,7 @@ function unparkInput(plan) {
 function releaseParked(id, p = st.parked.get(id)) {
   st.parked.delete(id);
   if (!p) return;
+  dropFilters(id, p.input);
   dropVolume(id);
   dropNoise(id);
   st.sizes.delete(id);
@@ -523,14 +552,22 @@ function releaseParked(id, p = st.parked.get(id)) {
   }
 }
 
-/** Parked sources unused for PARK_MS go, and the oldest go first past PARK_MAX. */
+/** Parked sources unused for PARK_MS go. Past PARK_MAX, a color goes before a camera or capture, then the oldest. */
+function parkVictim() {
+  let pick = null;
+  for (const [id, p] of st.parked) {
+    if (!pick || (p.plan.kind === "color" && st.parked.get(pick).plan.kind !== "color")) pick = id;
+  }
+  return pick;
+}
 function parkSweep(now = Date.now()) {
   for (const [id, p] of [...st.parked]) if (now - p.at > PARK_MS) releaseParked(id, p);
-  while (st.parked.size > PARK_MAX) releaseParked(st.parked.keys().next().value);
+  while (st.parked.size > PARK_MAX) releaseParked(parkVictim());
 }
 
 function removeInput(id) {
   if (st.parked.has(id)) releaseParked(id);
+  dropFilters(id, st.inputs.get(id));
   dropNoise(id);
   st.volmeters.get(id)?.destroy();
   st.volmeters.delete(id);
@@ -1224,6 +1261,132 @@ async function describe({ shots = false } = {}) {
   return out;
 }
 
+/** Bytes Studio sent for an image or video become a file in the engine's data folder before the scene is planned. */
+function prepareScene(scene) {
+  if (!scene || !Array.isArray(scene?.sources) || !st.mediaDir) return scene;
+  let changed = false;
+  const sources = scene.sources.map((s) => {
+    if (!s || (s.kind !== "image" && s.kind !== "media") || s.file || (s.bytes == null && s.data == null)) return s;
+    try {
+      const next = materializeSource(s, st.mediaDir, (file, buf) => {
+        mkdirSync(path.win32.dirname(file), { recursive: true });
+        writeFileSync(file, buf);
+      });
+      if (next !== s) changed = true;
+      return next;
+    } catch (e) {
+      log("source", "error", `file: ${e?.message ?? e}`);
+      return s;
+    }
+  });
+  return changed ? { ...scene, sources } : scene;
+}
+
+/** OBS's mask filter needs a file. One circle, written once, shared by every source that asks for it. */
+function circleMaskPath() {
+  if (st.circleMask) return st.circleMask;
+  const dir = st.appData ? path.join(st.appData, "masks") : path.join(os.tmpdir(), "wl-masks");
+  mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, "circle.png");
+  if (!existsSync(file)) writeFileSync(file, circlePng(256));
+  st.circleMask = file;
+  return file;
+}
+
+function dropFilters(id, input) {
+  const list = st.sourceFilters.get(id) ?? [];
+  st.sourceFilters.delete(id);
+  st.filterKey.delete(id);
+  for (const f of list) {
+    try {
+      input?.removeFilter(f);
+    } catch {
+      /* source already gone */
+    }
+    try {
+      f.release?.();
+    } catch {
+      /* gone */
+    }
+  }
+}
+
+/** Chroma key and mask on a camera, image or video. Only the filters we added are replaced. */
+function applyFilters(id, input, filters) {
+  const key = JSON.stringify(filters ?? []);
+  if (st.filterKey.get(id) === key) return;
+  dropFilters(id, input);
+  const made = [];
+  for (const spec of filters ?? []) {
+    try {
+      const settings = { ...spec.settings };
+      if (spec.shape === "circle") settings.image = circleMaskPath();
+      const f = st.osn.FilterFactory.create(spec.obsId, obsName(`${id}-${spec.name}`), settings);
+      input.addFilter(f);
+      made.push(f);
+    } catch (e) {
+      log("source", "error", `filter ${spec?.name}: ${e?.message ?? e}`);
+    }
+  }
+  st.sourceFilters.set(id, made);
+  st.filterKey.set(id, key);
+}
+
+/** "m0" / "v1" from an overlay page URL, or null. */
+function overlayPageOf(url) {
+  try {
+    const u = new URL(String(url ?? ""));
+    const plane = u.searchParams.get("plane");
+    if (!/^\d{1,2}$/.test(plane ?? "")) return null;
+    return `${u.searchParams.get("canvas") === "v" ? "v" : "m"}${plane}`;
+  } catch {
+    return null;
+  }
+}
+
+/** The page's idle pace wins over the fps baked into the scene, until the page says it's animating again. */
+function reapplyPace(plan, live) {
+  const n = st.pace.get(overlayPageOf(plan.settings?.url) ?? "");
+  if (!n || live.settings?.fps === n) return;
+  try {
+    live.update({ fps: n });
+  } catch (e) {
+    log("source", "error", `overlay fps: ${e?.message ?? e}`);
+  }
+}
+
+function setOverlayPace({ page, fps }) {
+  const n = Math.round(Number(fps));
+  if (typeof page !== "string" || !/^[mv]\d{1,2}$/.test(page) || n < 1 || n > 30) return { ok: false };
+  st.pace.set(page, n);
+  let updated = 0;
+  for (const plan of [st.plan, st.vplan]) {
+    if (!plan) continue;
+    for (const [id, input] of plan.inputs) {
+      if (input.kind !== "overlay" || overlayPageOf(input.settings?.url) !== page) continue;
+      const live = st.inputs.get(id);
+      if (!live || live.settings?.fps === n) continue;
+      try {
+        live.update({ fps: n });
+        updated++;
+      } catch (e) {
+        log("source", "error", `overlay fps: ${e?.message ?? e}`);
+      }
+    }
+  }
+  return { ok: true, updated };
+}
+
+/** Smoke and unit tests. Not one of Studio's calls (the app's client never sends it). */
+function debug(args) {
+  if (args?.op === "parked") return { ids: [...st.parked.keys()], max: PARK_MAX, ms: PARK_MS };
+  if (args?.op === "sweep") {
+    parkSweep(Number.isFinite(args.now) ? args.now : Date.now());
+    return { ids: [...st.parked.keys()] };
+  }
+  return { ok: false };
+}
+
 const HANDLERS = {
   init,
   shutdown,
@@ -1235,7 +1398,9 @@ const HANDLERS = {
   startStream: need(startStream),
   stopStream: need(stopStream),
   reconnectStream: need(reconnectStream),
+  setOverlayPace: need(setOverlayPace),
   describe: need(describe),
+  debug: need(debug),
 };
 
 parent.on("message", async (e) => {

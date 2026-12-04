@@ -57,7 +57,7 @@ Studio (web page in the app)  --whosliveDesktop.engine-->  app main process (src
     | { id, kind: "mic", device }                  // mics and line-ins (a console's audio), raw like OBS
     | { id, kind: "speakers", device? }            // desktop audio
     | { id, kind: "app-audio", window }            // one app's sound (OBS's Application Audio Capture)
-    | { id, kind: "image" | "media", file, loop? } // files on this PC
+    | { id, kind: "image" | "media", file, loop?, chroma?, mask? } // files on this PC; bytes instead of file when capabilities say so
     | { id, kind: "browser", url, width, height, css?, fps? }
     | { id, kind: "overlay", url }                 // a transparent full-canvas page with Studio's own layers
     | { id, kind: "color", color }
@@ -164,3 +164,60 @@ there's always a top plane.
   connects late gets the picture as it is first (scene, theme, pictures, chat), then every change.
 
 Studio: `whosliveDesktop.engine.overlay.endpoint()` gives `{ port, key }`; `post(msg)` passes a compositor message on.
+
+An overlay page decodes only the pictures its own plane draws (a background GIF is not decoded again on the chat plane). Stickers go to the top plane only. When a plane has nothing moving (no video track, GIF, 3D, stickers, themed frame, sound-scaled layer, or a chat line or alert that just arrived), the page drops its compositor to 1 fps and asks the engine to sample that browser source at 2 fps. The next chat line, alert, or animation puts it back. Hardware acceleration for every OBS browser source is turned on when the engine starts (`SetBrowserAcceleration`).
+
+Game capture and browser sources are not kept warm across a scene change: they are released immediately. Other sources (a camera, a window, a display) stay ready for 60 seconds, two at a time. A color is dropped before a camera when a third one would be kept.
+
+## Engine capabilities
+
+`whosliveDesktop.engine.version` stays **3**. The web already treats `version >= 4` together with `pictures: true` as per-platform renditions, which this build does not advertise. Gate the behaviour below on `engine.capabilities`. When a flag is missing, keep sending scenes exactly as today: images and GIFs inside overlay planes, videos and phone cameras as overlay WebRTC tracks, cameras with effects on the overlay path. This build still accepts those scenes.
+
+```js
+engine.capabilities = {
+  nativeImages: true,    // static images and GIFs as OBS image sources
+  nativeMedia: true,     // video files as OBS media sources (hardware decode)
+  chromaKey: true,       // OBS chroma key on a camera, image or video
+  circleMask: true,      // OBS alpha mask, circle or a mask file
+  maxOverlayPlanes: 2,   // please send at most two overlay browser sources per canvas
+  overlayIdleFps: true,  // the app already slows idle overlay pages; nothing to send
+}
+```
+
+### `nativeImages`
+
+For each image or GIF, send a scene source and a normal layer. Do not also `overlay.post` an `image` message for that id, and do not put the layer in an overlay plane.
+
+```js
+{ id, kind: "image", file: "C:\\path\\logo.png" }
+// or, when the page has bytes and no path (32 MB max):
+{ id, kind: "image", mime: "image/png" | "image/jpeg" | "image/gif" | "image/webp", bytes: ArrayBuffer }
+```
+
+The app writes `bytes` under its own engine data folder and opens OBS's image source, which animates GIFs. The layer uses the normal box (`x`, `y`, `w`, `h`, `fit`, `crop`, `opacity`, `flipX`, `flipY`).
+
+### `nativeMedia`
+
+A video file on this PC is OBS's media source with hardware decode, not a 25 Mbps WebRTC track into an overlay page:
+
+```js
+{ id, kind: "media", file: "C:\\path\\clip.mp4", loop: true }
+// or bytes, 64 MB max: mime "video/mp4" | "video/webm" | "video/quicktime"
+```
+
+A larger file has to use `file`. Phone cameras and live effect cams have no file; keep them as overlay tracks. When `nativeMedia` is true, cap each of those remaining tracks near 8 Mbps (`maxBitrate`) instead of 25 Mbps. The app cannot change a track the page already encoded.
+
+### `chromaKey` and `circleMask`
+
+On a `camera`, `image` or `media` source. The filter applies to the whole source, so send it only when every visible layer of that source wants the same key or mask. Flip and scale-to-sound are already native layer fields; a camera that only flips or scales does not need an overlay plane.
+
+```js
+chroma: { color: "#00ff00", similarity?: 1-1000, smoothness?: 1-1000, spill?: 1-1000 } // defaults 400, 80, 100
+mask: "circle" | { file: "C:\\path\\mask.png" }
+```
+
+`chroma` is OBS's chroma key. `mask: "circle"` is OBS's alpha mask with a circle the app generates. A bad color is ignored and the source still loads.
+
+### `maxOverlayPlanes`
+
+Send at most two `kind: "overlay"` sources per canvas (the main picture and the vertical picture counted separately). Use one when every Studio-drawn layer can sit above the native sources. Use a second only for layers that must stay behind a native source, such as a background under the game. The app still creates every overlay an older Studio sends, so a page that has not opted in is unchanged.

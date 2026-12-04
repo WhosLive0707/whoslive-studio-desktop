@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import WebSocket from "ws";
-import { OverlayFeed, OverlayState, toWire } from "../../src/engine/overlayFeed.js";
+import { OverlayFeed, OverlayState, pagePictureUse, pageWantsMessage, toWire } from "../../src/engine/overlayFeed.js";
 
 test("a late page catches up: latest of each, images, chat, icons, stickers, then planes and the scene", () => {
   const s = new OverlayState();
@@ -96,6 +96,8 @@ test("the overlay page and Studio's compositor script are served on this PC; not
   assert.equal(page.status, 200);
   assert.match(page.type, /text\/html/);
   assert.match(page.body, /initCanvas/);
+  assert.match(page.body, /&page=/);
+  assert.match(page.body, /renderMode/);
   const js = await get("/assets/compositor.worker-Ab1.js");
   assert.equal(js.status, 200);
   assert.match(js.type, /javascript/);
@@ -155,6 +157,50 @@ test("a page says which it is; Studio's side of a connection reaches only that p
   assert.ok(!feed.state.replay().some((m) => m.type === "rtc"));
   a.ws.close();
   b.ws.close();
+  feed.stop();
+});
+
+test("a page decodes only the pictures its plane draws, and stickers only on the top plane", () => {
+  const s = new OverlayState();
+  s.take({ type: "scene", scene: { layers: [{ id: "L1", sourceId: "gif" }, { id: "L2", sourceId: "logo" }] } });
+  s.take({ type: "planes", planes: { 0: { layers: ["L1"], top: false }, 1: { layers: ["L2"], top: true } } });
+  const back = pagePictureUse(s, "m0");
+  const top = pagePictureUse(s, "m1");
+  assert.equal(pageWantsMessage({ type: "image", id: "gif" }, back), true);
+  assert.equal(pageWantsMessage({ type: "image", id: "logo" }, back), false);
+  assert.equal(pageWantsMessage({ type: "image", id: "logo" }, top), true);
+  assert.equal(pageWantsMessage({ type: "stickers", spot: "corners" }, back), false);
+  assert.equal(pageWantsMessage({ type: "stickers", spot: "corners" }, top), true);
+  assert.equal(pageWantsMessage({ type: "chat", channel: "n" }, back), true);
+  assert.equal(pagePictureUse(s, "m9").ids.size, 0);
+  assert.equal(pagePictureUse(new OverlayState(), "m0"), null);
+});
+
+test("each connected page is sent only its plane's pictures", async () => {
+  const feed = new OverlayFeed();
+  const { port, key } = await feed.start();
+  const scene = { type: "scene", scene: { layers: [{ id: "L1", sourceId: "gif" }, { id: "L2", sourceId: "logo" }] } };
+  const planes = { type: "planes", planes: { 0: { layers: ["L1"], top: false }, 1: { layers: [], top: true } } };
+  feed.post(scene);
+  feed.post(planes);
+  const back = await open(`ws://127.0.0.1:${port}/feed?key=${key}&page=m0`);
+  const top = await open(`ws://127.0.0.1:${port}/feed?key=${key}&page=m1`);
+  await until(() => back.got.some((m) => m.type === "scene") && top.got.some((m) => m.type === "scene"));
+  feed.post({ type: "image", id: "gif", data: new Uint8Array([1]).buffer, mime: "image/gif" });
+  feed.post({ type: "image", id: "logo", data: new Uint8Array([2]).buffer, mime: "image/png" });
+  feed.post({ type: "stickers", spot: "corners", arts: [{ png: new Uint8Array([3]).buffer }] });
+  await until(() => back.got.some((m) => m.type === "image" && m.id === "gif"));
+  await until(() => top.got.some((m) => m.type === "stickers"));
+  await new Promise((r) => setTimeout(r, 40));
+  assert.deepEqual(back.got.filter((m) => m.type === "image").map((m) => m.id), ["gif"]);
+  assert.ok(!top.got.some((m) => m.type === "image"));
+  assert.ok(!back.got.some((m) => m.type === "stickers"));
+  // A layer that moves onto the top plane is sent then, not before.
+  feed.post({ type: "planes", planes: { 0: { layers: [], top: false }, 1: { layers: ["L2"], top: true } } });
+  await until(() => top.got.some((m) => m.type === "image" && m.id === "logo"));
+  assert.ok(!top.got.some((m) => m.type === "image" && m.id === "gif"));
+  back.ws.close();
+  top.ws.close();
   feed.stop();
 });
 

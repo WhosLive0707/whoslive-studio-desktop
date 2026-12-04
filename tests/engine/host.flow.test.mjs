@@ -95,6 +95,7 @@ test("Studio drives OBS: scene, devices, mixer, preview, then a stream that reac
   await h.until(() => h.events.find((e) => e.event === "hello"));
   const init = await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
   assert.equal(init.ready, true);
+  assert.deepEqual(h.osnLog().find((e) => e[0] === "browser-hw"), ["browser-hw", true]);
 
   const dev = await h.call("devices", {});
   assert.deepEqual(dev.cameras, [{ id: "Cam Link 4K:\\\\?\\usb#1", name: "Cam Link 4K" }]);
@@ -329,7 +330,7 @@ test("the vertical picture: its own canvas and layers, the main picture's copies
   assert.equal(log.filter((e) => e[0] === "display" && e[1] === "wl-preview-vertical").length, 2);
 });
 
-test("switching scenes back and forth reuses every source: nothing is created or released again", { skip }, async (t) => {
+test("scene switches reuse a camera, and release game capture and browser pages instead of parking them", { skip }, async (t) => {
   const h = startHost();
   t.after(() => h.child.kill());
   await h.until(() => h.events.find((e) => e.event === "hello"));
@@ -340,15 +341,19 @@ test("switching scenes back and forth reuses every source: nothing is created or
   b.layers = [...b.layers, { id: "L-page", source: "page", x: 0, y: 0, w: 800, h: 600 }];
   await h.call("setScene", a);
   await h.call("setScene", b);
-  const made = () => h.osnLog().filter((e) => e[0] === "input" && !e[2].startsWith("wl-enum-"));
+  const made = () => h.osnLog().filter((e) => e[0] === "input" && !e[2].startsWith("wl-enum-") && e[2] === "wl-cam");
   const before = made().length;
   for (let i = 0; i < 25; i++) {
     await h.call("setScene", a);
     await h.call("setScene", b);
   }
-  assert.equal(made().length, before, "no source was created again");
-  const released = h.osnLog().filter((e) => e[0] === "release" && (e[1] === "wl-game" || e[1] === "wl-page"));
-  assert.equal(released.length, 0, "no source was torn down on a scene switch");
+  assert.equal(made().length, before, "the camera was not created again");
+  assert.ok(h.osnLog().some((e) => e[0] === "release" && e[1] === "wl-game"), "game capture is released when the scene leaves it");
+  assert.ok(h.osnLog().some((e) => e[0] === "release" && e[1] === "wl-page"), "a browser page is released when the scene leaves it");
+  const parked = await h.call("debug", { op: "parked" });
+  assert.ok(!parked.ids.includes("game") && !parked.ids.includes("page"));
+  assert.equal(parked.max, 2);
+  assert.equal(parked.ms, 60_000);
 });
 
 test("a parked source is never heard: muted and off monitoring while no scene shows it, its sound back exactly when shown", { skip }, async (t) => {
@@ -357,8 +362,8 @@ test("a parked source is never heard: muted and off monitoring while no scene sh
   await h.until(() => h.events.find((e) => e.event === "hello"));
   await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
   const a = scene();
-  a.sources = [...a.sources, { id: "page", kind: "browser", url: "https://example.com/music", width: 800, height: 600 }, { id: "clip", kind: "media", file: "C:\\clips\\intro.mp4" }];
-  a.layers = [...a.layers, { id: "L-page", source: "page", x: 0, y: 0, w: 800, h: 600 }, { id: "L-clip", source: "clip", x: 0, y: 0, w: 640, h: 360 }];
+  a.sources = [...a.sources, { id: "page", kind: "window", window: "Music:Chrome_WidgetWin_1:chrome.exe" }, { id: "clip", kind: "media", file: "C:\\clips\\intro.mp4" }, { id: "alerts", kind: "browser", url: "https://example.com/alerts", width: 400, height: 300 }];
+  a.layers = [...a.layers, { id: "L-page", source: "page", x: 0, y: 0, w: 800, h: 600 }, { id: "L-clip", source: "clip", x: 0, y: 0, w: 640, h: 360 }, { id: "L-alerts", source: "alerts", x: 0, y: 0, w: 400, h: 300 }];
   const b = { ...scene(), sources: scene().sources.filter((s) => s.id !== "game"), layers: scene().layers.filter((l) => l.source !== "game") };
   await h.call("setScene", a);
   // The streamer hears the page in their headphones (monitor and output) at 70%.
@@ -373,6 +378,8 @@ test("a parked source is never heard: muted and off monitoring while no scene sh
   assert.equal(last("monitoring", "wl-page", mark), 0, "parked page off the headphones");
   assert.ok(!h.osnLog().some((e) => e[0] === "output-source" && e[2] === "wl-page"));
   assert.ok(!h.osnLog().some((e) => e[0] === "release" && e[1] === "wl-page"), "kept alive");
+  assert.ok(h.osnLog().slice(mark).some((e) => e[0] === "release" && e[1] === "wl-game"), "game capture is not parked");
+  assert.ok(h.osnLog().slice(mark).some((e) => e[0] === "release" && e[1] === "wl-alerts"), "a browser page is not parked");
   // A media file is never parked: it's released, so it can't keep looping with nobody watching.
   assert.ok(h.osnLog().slice(mark).some((e) => e[0] === "release" && e[1] === "wl-clip"), "media released");
   // Studio changes the page's mixer while it's parked: it must stay silent until shown.
@@ -420,4 +427,73 @@ test("a webcam with its mic off stays muted when it comes back from parking", { 
   await h.call("setScene", a);
   const muted = h.osnLog().slice(mark).filter((e) => e[0] === "muted" && e[1] === "wl-cam").at(-1);
   assert.deepEqual(muted, ["muted", "wl-cam", true]);
+});
+
+test("at most two sources stay parked, a color is dropped before a camera, and they go after a minute", { skip }, async (t) => {
+  const h = startHost();
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  const full = {
+    canvas: { width: 1920, height: 1080, fps: 60 },
+    sources: [
+      { id: "cam", kind: "camera", device: "Cam Link 4K:\\\\?\\usb#1" },
+      { id: "win", kind: "window", window: "A:B:c.exe" },
+      { id: "mon", kind: "display", monitor: "\\\\?\\DISPLAY1" },
+      { id: "box", kind: "color", color: "#112233" },
+    ],
+    layers: [
+      { id: "L-cam", source: "cam", x: 0, y: 0, w: 400, h: 300 },
+      { id: "L-win", source: "win", x: 0, y: 0, w: 800, h: 600 },
+      { id: "L-mon", source: "mon", x: 0, y: 0, w: 1920, h: 1080 },
+      { id: "L-box", source: "box", x: 0, y: 0, w: 100, h: 100 },
+    ],
+  };
+  const onlyCam = { ...full, sources: full.sources.filter((s) => s.id === "cam"), layers: full.layers.filter((l) => l.source === "cam") };
+  await h.call("setScene", full);
+  await h.call("setScene", onlyCam);
+  const parked = await h.call("debug", { op: "parked" });
+  assert.deepEqual([...parked.ids].sort(), ["mon", "win"]);
+  assert.ok(h.osnLog().some((e) => e[0] === "release" && e[1] === "wl-box"), "the color was released to stay within two parked sources");
+  assert.ok(!h.osnLog().some((e) => e[0] === "release" && e[1] === "wl-cam"));
+  const gone = await h.call("debug", { op: "sweep", now: Date.now() + 120_000 });
+  assert.deepEqual(gone.ids, []);
+  assert.ok(h.osnLog().some((e) => e[0] === "release" && e[1] === "wl-win"));
+});
+
+test("an idle overlay page is sampled slower, and a scene update does not put it back to 30", { skip }, async (t) => {
+  const h = startHost();
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  const sceneOv = (fps = 30) => ({
+    canvas: { width: 1920, height: 1080, fps: 60 },
+    sources: [{ id: "ov", kind: "overlay", url: "http://127.0.0.1:9/overlay.html?plane=1&fps=30", fps }],
+    layers: [{ id: "L-ov", source: "ov", x: 0, y: 0, w: 1920, h: 1080 }],
+  });
+  await h.call("setScene", sceneOv());
+  assert.deepEqual(await h.call("setOverlayPace", { page: "m1", fps: 2 }), { ok: true, updated: 1 });
+  assert.deepEqual(h.osnLog().filter((e) => e[0] === "update" && e[1] === "wl-ov").at(-1), ["update", "wl-ov", { fps: 2 }]);
+  await h.call("setScene", sceneOv());
+  assert.equal(h.osnLog().filter((e) => e[0] === "update" && e[1] === "wl-ov" && e[2].fps === 30).length, 0);
+  await h.call("setOverlayPace", { page: "m1", fps: 30 });
+  assert.equal(h.osnLog().filter((e) => e[0] === "update" && e[1] === "wl-ov").at(-1)[2].fps, 30);
+});
+
+test("a camera chroma key and a circle mask become OBS filters", { skip }, async (t) => {
+  const h = startHost();
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  await h.call("setScene", {
+    canvas: { width: 1920, height: 1080, fps: 60 },
+    sources: [{ id: "cam", kind: "camera", device: "Cam Link 4K:\\\\?\\usb#1", chroma: { color: "#00ff00" }, mask: "circle" }],
+    layers: [{ id: "L-cam", source: "cam", x: 0, y: 0, w: 640, h: 360 }],
+  });
+  const added = h.osnLog().filter((e) => e[0] === "filter-add" && String(e[1]).startsWith("wl-cam-"));
+  assert.equal(added.length, 2);
+  assert.equal(added.find((e) => e[2] === "chroma_key_filter_v2")[3].key_color, 0x00ff00);
+  const mask = added.find((e) => e[2] === "mask_filter");
+  assert.equal(mask[3].type, 0);
+  assert.match(mask[3].image, /circle\.png$/);
 });
