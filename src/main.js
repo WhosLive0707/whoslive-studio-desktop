@@ -7,7 +7,8 @@ import { captureKeyOk, findAgain, rememberPick } from "./captureMemory.js";
 import { CHANNEL, OFFICIAL } from "./channel.js";
 import { EngineClient, engineAvailable } from "./engine/client.js";
 import { OverlayFeed } from "./engine/overlayFeed.js";
-import { parseObsProcessCsv, scopedObsMemory } from "./obsMemory.js";
+import { memoryReportOf, parseObsProcessCsv, scopedObsMemory } from "./obsMemory.js";
+import { studioFrameRate } from "./studioPace.js";
 import { AUTOPLAY_FREE, UA_FALLBACK } from "./names.js";
 import { ObsReader } from "./obs.js";
 import { kindOf, pickCaptureSource } from "./picker.js";
@@ -50,8 +51,14 @@ const obs = new ObsReader();
 let engine = null;
 const useEngine = () => engine ??= new EngineClient({
   version: app.getVersion(),
-  log: (stage, level, msg) => { if (level === "error") console.error(`[engine] ${stage}: ${msg}`); },
-  onLive: (live) => updates?.setLive(live),
+  log: (stage, level, msg) => {
+    if (stage === "priority") console.log(`[engine] ${msg}`);
+    else if (level === "error") console.error(`[engine] ${stage}: ${msg}`);
+  },
+  onLive: (live) => {
+    updates?.setLive(live);
+    applyStudioPace();
+  },
   onPreview: () => banner?.place(),
 });
 /** Studio's overlays for the engine's stream (overlayFeed.js): started on Studio's first call. */
@@ -353,7 +360,19 @@ async function memoryReport() {
       /* not available: report the app's own processes only, never every obs64 on the PC */
     }
   }
-  return { procs, obs, totalMb: procs.reduce((a, p) => a + p.mb, 0) + obs.obs64 + obs.browserPages };
+  return memoryReportOf(procs, obs, engine?.priority);
+}
+/** The Studio window's compositor. Full rate while setting up; low while the engine is live, and one frame a second
+ *  when that window is minimized or hidden. Timers stay on: this page still forwards overlays while a game covers it. */
+function applyStudioPace() {
+  const w = win;
+  if (!w || w.isDestroyed()) return;
+  const fps = studioFrameRate({ live: !!engine?.streaming, minimized: w.isMinimized(), visible: w.isVisible() });
+  try {
+    w.webContents.setFrameRate(fps);
+  } catch {
+    /* closing */
+  }
 }
 function watch(wc) {
   wc.setWindowOpenHandler(({ url }) => {
@@ -422,6 +441,8 @@ function createWindow() {
   });
   if (settings.maximized) win.maximize();
   win.once("ready-to-show", () => win?.show());
+  for (const ev of ["minimize", "restore", "hide", "show"]) win.on(ev, () => applyStudioPace());
+  applyStudioPace();
   const wc = win.webContents;
   watch(wc);
   wc.on("did-fail-load", (_e, code, _desc, url, isMain) => {

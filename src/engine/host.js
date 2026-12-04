@@ -15,6 +15,8 @@ import { materializeSource, winMediaDir } from "./mediaFiles.js";
 import { diffScene, emptyDiff, planScene } from "./scene.js";
 import { RelayLink } from "./relay.js";
 import { AUDIO_ONLY } from "./sources.js";
+import { beginEnginePriority } from "./priority.js";
+import { applyWindowsPriority } from "./winPriority.js";
 import { clipLayer, programItem, programLayer, programMap, programRegion } from "./vertical.js";
 
 /* global require */
@@ -79,6 +81,8 @@ const st = {
   // Overlay page id ("m0", "v1") -> fps the page asked for while it is or isn't animating. Not written into the plan,
   // so a scene update that still says 30 doesn't undo an idle page.
   pace: new Map(),
+  /** What priority actually landed: { process, gpu }. Null names mean that part was refused or isn't Windows. */
+  priority: { process: null, gpu: null },
   appData: "",
   mediaDir: "",
   circleMask: "",
@@ -100,8 +104,36 @@ const fromObsName = (n) => (typeof n === "string" && n.startsWith("wl-") ? n.sli
 
 /* ---------------- start and stop ---------------- */
 
+function publishPriority(next) {
+  if (st.priority.process === next.process && st.priority.gpu === next.gpu) return;
+  st.priority = next;
+  log("priority", "info", `process ${next.process ?? "unchanged"}, gpu ${next.gpu ?? "unchanged"}`);
+}
+
+/** Above Normal on obs64, and OBS's GPU scheduling class. A missing API or a refused class stays at what Windows gave it. */
+function raisePriority(osn) {
+  beginEnginePriority({
+    platform: process.platform,
+    rootPid: process.pid,
+    setProcess: () => {
+      if (typeof osn.NodeObs.SetProcessPriority !== "function") return false;
+      // Runs inside obs64 (obs-studio-node's server): SetPriorityClass(ABOVE_NORMAL), which needs no administrator.
+      osn.NodeObs.SetProcessPriority("AboveNormal");
+      return true;
+    },
+    applyNative: (pid) => applyWindowsPriority(pid),
+    onResult: publishPriority,
+  });
+  // OBS's graphics setting "force GPU as render device". Already the default; setting it keeps the config there.
+  try {
+    osn.NodeObs.SetForceGPURendering?.(true);
+  } catch {
+    /* the build doesn't expose it, or it refused: the engine still renders */
+  }
+}
+
 function init({ dir, appData, version }) {
-  if (st.osn) return { ready: true, encoders: st.osn.VideoEncoderFactory.types() };
+  if (st.osn) return { ready: true, encoders: st.osn.VideoEncoderFactory.types(), priority: st.priority };
   st.dir = dir;
   st.appData = typeof appData === "string" ? appData : "";
   st.mediaDir = winMediaDir(st.appData);
@@ -127,6 +159,7 @@ function init({ dir, appData, version }) {
   } catch (e) {
     log("browser", "error", `hardware acceleration: ${e?.message ?? e}`);
   }
+  raisePriority(osn);
   osn.NodeObs.RegisterVolmeterCallback(onLevels);
   // obs-studio-node only polls the meters from the worker that RegisterSourceCallback starts: without it no levels ever
   // arrive (every meter in Studio stays empty and Scale to sound never moves).
@@ -142,7 +175,7 @@ function init({ dir, appData, version }) {
   st.timers.push(setInterval(sizeTick, 500));
   st.timers.push(setInterval(statsTick, 1000));
   st.timers.push(setInterval(() => parkSweep(), 30_000));
-  return { ready: true, encoders: osn.VideoEncoderFactory.types() };
+  return { ready: true, encoders: osn.VideoEncoderFactory.types(), priority: st.priority };
 }
 
 function initError(code) {
@@ -1203,9 +1236,9 @@ function statsTick() {
             secs: Math.round((Date.now() - out.startedAt) / 1000),
           }
         : { live: false, skippedFrames: ctx?.skippedFrames ?? 0, encodedFrames: ctx?.encodedFrames ?? 0 };
-    emit("stats", { ...common, ...live(st.outs.get("main"), st.ctx) });
+    emit("stats", { ...common, ...live(st.outs.get("main"), st.ctx), priority: st.priority });
     const v = st.outs.get("vertical");
-    if (v) emitFor("vertical", "stats", { ...common, ...live(v, st.vctx) });
+    if (v) emitFor("vertical", "stats", { ...common, ...live(v, st.vctx), priority: st.priority });
   } catch {
     /* engine going down */
   }
@@ -1341,10 +1374,24 @@ function overlayPageOf(url) {
   }
 }
 
+/** The stream's fps for this picture, so an overlay is never sampled faster than frames that actually go out. */
+function streamFpsFor(page) {
+  const plan = String(page).startsWith("v") ? st.vplan : st.plan;
+  const n = Math.round(Number(plan?.canvas?.fps));
+  return n >= 1 && n <= 60 ? n : 60;
+}
+
+function paceCap(page, fps) {
+  return Math.max(1, Math.min(fps, streamFpsFor(page)));
+}
+
 /** The page's idle pace wins over the fps baked into the scene, until the page says it's animating again. */
 function reapplyPace(plan, live) {
-  const n = st.pace.get(overlayPageOf(plan.settings?.url) ?? "");
-  if (!n || live.settings?.fps === n) return;
+  const page = overlayPageOf(plan.settings?.url) ?? "";
+  const asked = st.pace.get(page);
+  if (!asked) return;
+  const n = paceCap(page, asked);
+  if (live.settings?.fps === n) return;
   try {
     live.update({ fps: n });
   } catch (e) {
@@ -1354,17 +1401,18 @@ function reapplyPace(plan, live) {
 
 function setOverlayPace({ page, fps }) {
   const n = Math.round(Number(fps));
-  if (typeof page !== "string" || !/^[mv]\d{1,2}$/.test(page) || n < 1 || n > 30) return { ok: false };
+  if (typeof page !== "string" || !/^[mv]\d{1,2}$/.test(page) || n < 1 || n > 60) return { ok: false };
   st.pace.set(page, n);
+  const applied = paceCap(page, n);
   let updated = 0;
   for (const plan of [st.plan, st.vplan]) {
     if (!plan) continue;
     for (const [id, input] of plan.inputs) {
       if (input.kind !== "overlay" || overlayPageOf(input.settings?.url) !== page) continue;
       const live = st.inputs.get(id);
-      if (!live || live.settings?.fps === n) continue;
+      if (!live || live.settings?.fps === applied) continue;
       try {
-        live.update({ fps: n });
+        live.update({ fps: applied });
         updated++;
       } catch (e) {
         log("source", "error", `overlay fps: ${e?.message ?? e}`);

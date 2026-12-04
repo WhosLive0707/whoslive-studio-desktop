@@ -7,6 +7,7 @@ import { app, BrowserWindow, screen, utilityProcess } from "electron";
 import fs from "node:fs";
 import path from "node:path";
 import { noteStream } from "./live.js";
+import { reportPriority } from "./priority.js";
 
 const DIST = __dirname;
 
@@ -41,6 +42,8 @@ export class EngineClient {
     /** "main" / "vertical" -> that picture is streaming. */
     this.streams = new Map();
     this.streaming = false;
+    /** Last process / GPU priority the engine reported, for the memory report. */
+    this.priority = { process: null, gpu: null };
     /** Where each preview tile is, in DIP from the window's content origin, so the update notice can miss it. */
     this.tiles = new Map();
   }
@@ -138,7 +141,10 @@ export class EngineClient {
 
   init() {
     if (!this.initDone) {
-      this.initDone = this.post("init", { dir: engineDir(), appData: path.join(app.getPath("userData"), "engine"), version: this.version }).catch((e) => {
+      this.initDone = this.post("init", { dir: engineDir(), appData: path.join(app.getPath("userData"), "engine"), version: this.version }).then((r) => {
+        if (r?.priority) this.priority = reportPriority(r.priority);
+        return r;
+      }).catch((e) => {
         this.initDone = null;
         throw e;
       });
@@ -194,8 +200,10 @@ export class EngineClient {
 
   /** open / closed / stats from the engine. Either picture streaming counts as live. */
   watchLive(event, data) {
-    if (event === "stats") this.noteLive(data?.canvas, data?.live);
-    else if (event === "open") this.noteLive(data?.canvas, true);
+    if (event === "stats") {
+      if (data?.priority) this.priority = reportPriority(data.priority);
+      this.noteLive(data?.canvas, data?.live);
+    } else if (event === "open") this.noteLive(data?.canvas, true);
     else if (event === "closed") this.noteLive(data?.canvas, false);
   }
 

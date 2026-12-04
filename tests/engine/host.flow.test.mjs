@@ -95,7 +95,12 @@ test("Studio drives OBS: scene, devices, mixer, preview, then a stream that reac
   await h.until(() => h.events.find((e) => e.event === "hello"));
   const init = await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
   assert.equal(init.ready, true);
+  assert.deepEqual(init.priority, { process: "AboveNormal", gpu: null });
   assert.deepEqual(h.osnLog().find((e) => e[0] === "browser-hw"), ["browser-hw", true]);
+  assert.deepEqual(h.osnLog().find((e) => e[0] === "priority"), ["priority", "AboveNormal"]);
+  assert.deepEqual(h.osnLog().find((e) => e[0] === "gpu-render"), ["gpu-render", true]);
+  const pri = await h.until(() => h.events.find((e) => e.event === "stats" && e.data.priority?.process === "AboveNormal"));
+  assert.equal(pri.data.priority.gpu, null);
 
   const dev = await h.call("devices", {});
   assert.deepEqual(dev.cameras, [{ id: "Cam Link 4K:\\\\?\\usb#1", name: "Cam Link 4K" }]);
@@ -496,4 +501,37 @@ test("a camera chroma key and a circle mask become OBS filters", { skip }, async
   const mask = added.find((e) => e[2] === "mask_filter");
   assert.equal(mask[3].type, 0);
   assert.match(mask[3].image, /circle\.png$/);
+});
+
+test("a refused process priority does not stop the engine", { skip }, async (t) => {
+  const h = startHost({ MOCK_PRIORITY_FAIL: "1" });
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  const init = await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  assert.equal(init.ready, true);
+  assert.deepEqual(init.priority, { process: null, gpu: null });
+  assert.equal(h.osnLog().some((e) => e[0] === "priority"), false);
+  assert.deepEqual(h.osnLog().find((e) => e[0] === "gpu-render"), ["gpu-render", true]);
+  const stats = await h.until(() => h.events.find((e) => e.event === "stats"));
+  assert.deepEqual(stats.data.priority, { process: null, gpu: null });
+});
+
+test("an overlay is not sampled faster than the stream, and an idle page still drops to 2", { skip }, async (t) => {
+  const h = startHost();
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  await h.call("setScene", {
+    canvas: { width: 1920, height: 1080, fps: 30 },
+    sources: [{ id: "ov", kind: "overlay", url: "http://127.0.0.1:9/overlay.html?plane=0&fps=60", fps: 60 }],
+    layers: [{ id: "L-ov", source: "ov", x: 0, y: 0, w: 1920, h: 1080 }],
+  });
+  const made = h.osnLog().find((e) => e[0] === "input" && e[2] === "wl-ov");
+  assert.equal(made[3].fps, 30);
+  assert.match(made[3].url, /cap=30/);
+  assert.deepEqual(await h.call("setOverlayPace", { page: "m0", fps: 60 }), { ok: true, updated: 0 });
+  assert.deepEqual(await h.call("setOverlayPace", { page: "m0", fps: 2 }), { ok: true, updated: 1 });
+  assert.equal(h.osnLog().filter((e) => e[0] === "update" && e[1] === "wl-ov").at(-1)[2].fps, 2);
+  assert.deepEqual(await h.call("setOverlayPace", { page: "m0", fps: 60 }), { ok: true, updated: 1 });
+  assert.equal(h.osnLog().filter((e) => e[0] === "update" && e[1] === "wl-ov").at(-1)[2].fps, 30);
 });

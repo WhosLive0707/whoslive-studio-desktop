@@ -197,7 +197,7 @@ export class OverlayFeed {
             if (m.type === "hello") ws.page = from;
             else if (m.type === "pace") {
               const fps = Math.round(Number(m.fps));
-              if (ws.page === from && fps >= 1 && fps <= 30) this.onPage({ type: "pace", page: from, fps });
+              if (ws.page === from && fps >= 1 && fps <= 60) this.onPage({ type: "pace", page: from, fps });
               return;
             } else if (m.type !== "rtc" || ws.page !== from) return;
             this.onPage(m);
