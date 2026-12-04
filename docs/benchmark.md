@@ -30,7 +30,7 @@ Other switches:
 | `--only streamlabs --attach` | Sample a Streamlabs stream you started yourself. See below. |
 | `--self-test` | Run the checks that do not need Windows or OBS. |
 
-GitHub's `windows-latest` runners have no discrete GPU. A run there is a relative comparison (who costs more on the same CPU), not a prediction of game fps on a gaming PC. The workflow is `.github/workflows/bench.yml`. It starts only from the Actions tab (workflow_dispatch). It does not run on push, and it does not publish a release.
+GitHub's `windows-latest` runners have no discrete GPU. A run there is a relative comparison (who costs more on the same CPU), not a prediction of game fps on a gaming PC. The workflow is `.github/workflows/bench.yml`. It starts only from the Actions tab (workflow_dispatch). It does not run on push, and it does not publish a release. GitHub will not list that workflow until the file is on the default branch (`main`). Until then, the same job is the `bench` input on the Native engine workflow, which already lives on `main`, and it runs this branch's file.
 
 ## The scene
 
