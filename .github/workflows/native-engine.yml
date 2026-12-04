@@ -42,6 +42,11 @@ jobs:
         env:
           WL_ENGINE_DIR: vendor/obs-studio-node
         run: npx electron dist/engine-smoke.cjs
+      - name: Soak test the real engine (10 min stream, 300 scene switches, memory and CPU)
+        timeout-minutes: 20
+        env:
+          WL_ENGINE_DIR: vendor/obs-studio-node
+        run: npx electron dist/engine-soak.cjs
       - name: Test installer (dev app, installs next to WhosLive Studio; not published)
         run: npm run dist
         # Signed like release.yml (Azure Artifact Signing): without the credentials the signer waits forever.
