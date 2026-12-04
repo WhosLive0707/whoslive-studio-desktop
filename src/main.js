@@ -10,7 +10,7 @@ import { EngineClient, engineAvailable } from "./engine/client.js";
 import { OverlayFeed } from "./engine/overlayFeed.js";
 import { memoryReportOf, parseObsProcessCsv, scopedObsMemory } from "./obsMemory.js";
 import { studioFrameRate } from "./studioPace.js";
-import { AUTOPLAY_FREE, UA_FALLBACK } from "./names.js";
+import { AUTOPLAY_FREE, DATA_DIR, UA_FALLBACK } from "./names.js";
 import { ObsReader } from "./obs.js";
 import { kindOf, pickCaptureSource } from "./picker.js";
 import { promptText } from "./prompt.js";
@@ -19,6 +19,7 @@ import { parseSignInReturn, signInLink } from "./signIn.js";
 import { chromeIdentity, cleanStudioUrl, MENU_ACTIONS, openTarget, originOf, STUDIO_CHOICES, trustedOrigins } from "./studio.js";
 import { UpdateBanner } from "./updateBanner.js";
 import { AppUpdates } from "./updates.js";
+import { createAppLog } from "./appLog.js";
 
 const DIST = __dirname;
 const ICON = path.join(DIST, "icon.png");
@@ -54,13 +55,19 @@ let updates = null;
 let banner = null;
 let sources;
 const obs = new ObsReader();
+/** app-events.log (appLog.js): why a stream ended when the engine only says "stopped". */
+let appLogFn = null;
+const appLog = (event, fields) => (appLogFn ??= createAppLog(app.getPath(DATA_DIR)))(event, { live: !!engine?.streaming, ...fields });
 /** OBS's engine (libobs) for capture, encoding and streaming in the downloadable app: started on Studio's first call. */
 let engine = null;
 const useEngine = () => engine ??= new EngineClient({
   version: app.getVersion(),
   log: (stage, level, msg) => {
     if (stage === "priority") console.log(`[engine] ${msg}`);
-    else if (level === "error") console.error(`[engine] ${stage}: ${msg}`);
+    else if (level === "error") {
+      console.error(`[engine] ${stage}: ${msg}`);
+      appLog("engine-error", { stage, msg });
+    }
   },
   onLive: (live) => {
     updates?.setLive(live);
@@ -412,6 +419,7 @@ function watch(wc) {
       message: "Studio is still busy",
       detail: "You may be live or recording. Closing now stops it."
     });
+    appLog("busy-dialog", { answer: r === 0 ? "close-anyway" : "stay", url: wc.getURL() });
     if (r === 0) e.preventDefault();
   });
   wc.on("destroyed", () => {
@@ -459,6 +467,7 @@ function createWindow() {
     if (status >= 400 && isTrusted(url)) showProblem(status, studioUrl());
   });
   wc.on("render-process-gone", (_e, d) => {
+    appLog("page-gone", { reason: d.reason, exitCode: d.exitCode });
     if (d.reason === "clean-exit") return;
     // Never a blocking dialog here: showMessageBoxSync froze the whole app (and with it the engine's calls) until
     // someone answered. Studio comes straight back on its own; it learns why from the address, so the crash is
@@ -475,13 +484,17 @@ function createWindow() {
       title: "WhosLive Studio",
       message: "Studio stopped again",
       detail: `(${d.reason}) Your stream engine keeps running while Studio reloads.`
-    }).then(({ response }) => (response === 0 ? back() : app.quit()));
+    }).then(({ response }) => {
+      appLog("page-gone-dialog", { answer: response === 0 ? "reload" : "quit" });
+      response === 0 ? back() : app.quit();
+    });
   });
   // Shutdown and logoff emit session-end and then kill the process. Never prevent that, or the session hangs.
   win.on("session-end", () => {
     sessionEnding = true;
   });
   win.on("close", (e) => {
+    appLog("window-close", { focused: !!win?.isFocused(), minimized: !!win?.isMinimized() });
     if (!sessionEnding && closeDecision({ live: !!engine?.streaming, confirmed: closeOk, restarting: !!updates?.restarting }) === "ask") {
       e.preventDefault();
       if (asking || !win || win.isDestroyed()) return;
@@ -490,7 +503,9 @@ function createWindow() {
       win.focus();
       void dialog.showMessageBox(win, LIVE_CLOSE_DIALOG).then(({ response }) => {
         asking = false;
-        if (!closeConfirmed(response) || !win || win.isDestroyed()) return;
+        const answer = closeConfirmed(response) ? "end" : "keep";
+        appLog("live-close-dialog", { answer, via: "window" });
+        if (answer !== "end" || !win || win.isDestroyed()) return;
         closeOk = true;
         win.close();
       }).catch(() => {
@@ -502,6 +517,11 @@ function createWindow() {
     settings.maximized = win.isMaximized();
     settings.bounds = win.getNormalBounds();
     saveSettings(settings);
+  });
+  win.on("unresponsive", () => appLog("window-unresponsive"));
+  win.on("responsive", () => appLog("window-responsive"));
+  wc.on("console-message", (e) => {
+    if (e.level === "error") appLog("page-error", { message: e.message, source: `${e.sourceId}:${e.lineNumber}` });
   });
   win.on("closed", () => {
     banner?.destroy();
@@ -692,9 +712,11 @@ const ENGINE_QUIT_MS = 4000;
 /** The engine gone, or 2 s past its kill: quitting never hangs on it. */
 const engineGone = () => engine?.proc ? Promise.race([engine.stop(ENGINE_QUIT_MS), new Promise((r) => setTimeout(r, ENGINE_QUIT_MS + 2000))]) : Promise.resolve();
 let engineDown = false;
+app.on("child-process-gone", (_e, d) => appLog("process-gone", { type: d.type, reason: d.reason, exitCode: d.exitCode, name: d.name }));
 // Quit from the menu, Cmd/Ctrl+Q, or app.quit() (a tray Quit included) arrives here. While live, ask the same
 // question as the window's close button. Shutdown and logoff do not emit before-quit; session-end allows those.
 app.on("before-quit", (e) => {
+  appLog("before-quit", { engineDown });
   if (!sessionEnding && closeDecision({ live: !!engine?.streaming, confirmed: closeOk, restarting: !!updates?.restarting }) === "ask") {
     e.preventDefault();
     if (asking) return;
@@ -705,7 +727,9 @@ app.on("before-quit", (e) => {
     const pending = parent ? dialog.showMessageBox(parent, LIVE_CLOSE_DIALOG) : dialog.showMessageBox(LIVE_CLOSE_DIALOG);
     void pending.then(({ response }) => {
       asking = false;
-      if (!closeConfirmed(response)) return;
+      const answer = closeConfirmed(response) ? "end" : "keep";
+      appLog("live-close-dialog", { answer, via: "quit" });
+      if (answer !== "end") return;
       closeOk = true;
       app.quit();
     }).catch(() => {
@@ -724,6 +748,7 @@ app.on("will-quit", () => {
   overlayFeed?.stop();
 });
 app.on("window-all-closed", () => {
+  appLog("all-windows-closed", { restarting: !!updates?.restarting });
   if (updates?.restarting) return updates.install();
   if (process.platform !== "darwin") app.quit();
 });
