@@ -164,7 +164,11 @@ there's always a top plane.
 
 Studio: `whosliveDesktop.engine.overlay.endpoint()` gives `{ port, key }`; `post(msg)` passes a compositor message on.
 
-An overlay page decodes only the pictures its own plane draws (a background GIF is not decoded again on the chat plane). Stickers go to the top plane only. When a plane has nothing moving (no video track, GIF, 3D, stickers, themed frame, sound-scaled layer, or a chat line or alert that just arrived), the page drops its compositor to 1 fps and asks the engine to sample that browser source at 2 fps. The next chat line, alert, or animation puts it back. Hardware acceleration for every OBS browser source is turned on when the engine starts (`SetBrowserAcceleration`).
+An overlay page decodes only the pictures its own plane draws (a background GIF is not decoded again on the chat plane). Stickers go to the top plane only. When a plane has nothing moving (no video track, GIF, 3D, stickers, themed frame, sound-scaled layer, or a chat line or alert that just arrived), the page drops its compositor to 1 fps and asks the engine to sample that browser source at 2 fps. The messages still arrive, so the picture stays as it is. A plane is never sampled faster than the stream. The next chat line, alert, or animation puts it back. Hardware acceleration for every OBS browser source is turned on when the engine starts (`SetBrowserAcceleration`).
+
+While the engine is live, Studio's own window compositor drops to 10 fps (1 fps while that window is minimized or hidden) so it isn't painting at 60 on top of the game. The page's timers keep running, so overlay messages still reach the engine when a game covers the window. Stopping the stream restores 60.
+
+On Windows the engine process (obs64) is raised to Above Normal, which needs no administrator, and the GPU scheduling class OBS asks for is requested (Realtime, or High when hardware-accelerated GPU scheduling is on, then the next class down if Windows refuses it). What landed is on the memory report and on each stats event as `priority: { process, gpu }`. A missing API or a refused class leaves that part unset.
 
 Game capture and browser sources are not kept warm across a scene change: they are released immediately. Other sources (a camera, a window, a display) stay ready for 60 seconds, two at a time. A color is dropped before a camera when a third one would be kept.
 

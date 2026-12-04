@@ -98,6 +98,7 @@ test("the overlay page and Studio's compositor script are served on this PC; not
   assert.match(page.body, /initCanvas/);
   assert.match(page.body, /&page=/);
   assert.match(page.body, /renderMode/);
+  assert.match(page.body, /cap/);
   const js = await get("/assets/compositor.worker-Ab1.js");
   assert.equal(js.status, 200);
   assert.match(js.type, /javascript/);

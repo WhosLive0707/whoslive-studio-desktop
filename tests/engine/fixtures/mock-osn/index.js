@@ -28,7 +28,7 @@ class Input {
     this.filters = [];
     this.released = false;
     this.properties = { get: (p) => ({ details: { items: [{ name: `${id} first`, value: `${id}:${p}:1` }, { name: "none", value: "" }] } }) };
-    log.push(["input", id, name]);
+    log.push(["input", id, name, { ...settings }]);
   }
   get muted() {
     return this._muted;
@@ -162,6 +162,13 @@ module.exports = {
     InitShutdownSequence() {},
     SetBrowserAcceleration(on) {
       log.push(["browser-hw", on === true]);
+    },
+    SetProcessPriority(name) {
+      if (process.env.MOCK_PRIORITY_FAIL) throw new Error("access denied");
+      log.push(["priority", String(name)]);
+    },
+    SetForceGPURendering(on) {
+      log.push(["gpu-render", on === true]);
     },
     OBS_settings_getVideoDevices: () => [{ id: "Cam Link 4K:\\\\?\\usb#1", description: "Cam Link 4K" }],
     OBS_settings_getInputAudioDevices: () => [{ id: "default", description: "Default" }, { id: "{0.0.1}.{mic}", description: "Shure MV7" }],

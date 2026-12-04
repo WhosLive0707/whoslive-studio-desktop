@@ -41,6 +41,10 @@ test("overlays fill the canvas with a transparent page; only https (or this PC) 
   assert.equal(o.settings.fps, 30);
   assert.match(o.settings.css, /rgba\(0, 0, 0, 0\)/);
   assert.equal(toInput({ id: "ov", kind: "overlay", url: "http://127.0.0.1:9/overlay.html", fps: 60 }).settings.fps, 60);
+  const capped = toInput({ id: "ov", kind: "overlay", url: "http://127.0.0.1:9/overlay.html?fps=60", fps: 60 }, { width: 1920, height: 1080, fps: 30 });
+  assert.equal(capped.settings.fps, 30);
+  assert.match(capped.settings.url, /cap=30/);
+  assert.equal(toInput({ id: "b", kind: "browser", url: "http://127.0.0.1:9/page", fps: 60 }, { width: 1920, height: 1080, fps: 30 }).settings.fps, 60);
   assert.equal(toInput({ id: "ov", kind: "overlay", url: "javascript:alert(1)" }), null);
   assert.equal(toInput({ id: "b", kind: "browser", url: "http://evil.example/" }), null);
   assert.ok(toInput({ id: "b", kind: "browser", url: "http://127.0.0.1:4455/alerts" }));

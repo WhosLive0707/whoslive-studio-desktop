@@ -24,6 +24,8 @@ canvas{position:fixed;left:0;top:0;width:100vw;height:100vh}
   var q = new URLSearchParams(location.search);
   var num = function (k, d, lo, hi) { var n = Math.round(Number(q.get(k))); return isFinite(n) && n >= lo && n <= hi ? n : d; };
   var W = num("w", 1920, 16, 7680), H = num("h", 1080, 16, 4320), FPS = num("fps", 30, 1, 60);
+  // cap: the stream's fps, written by the app. Drawing faster than the stream never shows up on the platforms.
+  var CAP = num("cap", FPS, 1, 60), RATE = Math.min(FPS, CAP);
   var key = q.get("key") || "", plane = String(num("plane", 0, 0, 64)), worker = q.get("worker") || "";
   // The vertical picture's planes take Studio's vertical scene.
   var vertical = q.get("canvas") === "v";
@@ -36,7 +38,7 @@ canvas{position:fixed;left:0;top:0;width:100vw;height:100vh}
   cv.height = H;
   var off = cv.transferControlToOffscreen();
   var wk = new Worker(new URL(worker, location.href).href, { type: "module" });
-  wk.postMessage({ type: "initCanvas", canvas: off, fps: FPS }, [off]);
+  wk.postMessage({ type: "initCanvas", canvas: off, fps: RATE }, [off]);
   var ws = null;
   var send = function (m) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); };
 
@@ -154,7 +156,7 @@ canvas{position:fixed;left:0;top:0;width:100vw;height:100vh}
       wk.postMessage({ type: "source", id: "@fx3d-back", port: b.port1 }, [b.port1]);
       wk.postMessage({ type: "source", id: "@fx3d-front", port: f.port1 }, [f.port1]);
     }
-    w.postMessage({ type: "stream", ms: 4, periodMs: 1000 / FPS, fps: FPS });
+    w.postMessage({ type: "stream", ms: 4, periodMs: 1000 / RATE, fps: RATE });
   };
   var num2 = function (v, d) { var n = Math.round(Number(v)); return isFinite(n) && n >= 16 && n <= 7680 ? n : d; };
   var onAux = function (m) {
@@ -167,10 +169,11 @@ canvas{position:fixed;left:0;top:0;width:100vw;height:100vh}
   };
 
   // A plane that isn't moving (no video, GIF, 3D, stickers, themed frame, sound-scaled layer, or a chat/alert
-  // that just changed) is drawn at 2 fps. The compositor already understands renderMode: hubOnly ticks at 1 fps.
-  // OBS is asked, separately, to sample this page at the same pace (the app's setOverlayPace).
+  // that just changed) is drawn at 2 fps, and never faster than the stream when it is moving. The compositor
+  // already understands renderMode: hubOnly ticks at 1 fps. OBS is asked, separately, to sample this page at the
+  // same pace (the app's setOverlayPace). Messages are still delivered, so a still plane keeps the same picture.
   var busyUntil = 0, gifs = {}, agentOn = false, themeOn = false, stickersOn = false;
-  var auxKinds = {}, planeLayers = [], planeTop = false, planeTracks = [], planeFx = false, layers = [], paced = FPS, sawPlane = false;
+  var auxKinds = {}, planeLayers = [], planeTop = false, planeTracks = [], planeFx = false, layers = [], paced = RATE, sawPlane = false;
   var layerList = function (scene) { return scene && Array.isArray(scene.layers) ? scene.layers : []; };
   var planeHas = function (sourceId) {
     var want = {};
@@ -217,10 +220,10 @@ canvas{position:fixed;left:0;top:0;width:100vw;height:100vh}
     return performance.now() < busyUntil;
   };
   var consider = function () {
-    var fps = planeBusy() ? FPS : 2;
+    var fps = planeBusy() ? RATE : Math.min(2, RATE);
     if (fps === paced) return;
     paced = fps;
-    try { wk.postMessage({ type: "renderMode", hubOnly: fps < FPS }); } catch (e) {}
+    try { wk.postMessage({ type: "renderMode", hubOnly: fps < RATE }); } catch (e) {}
     send({ type: "pace", page: page, fps: fps });
   };
   setInterval(consider, 500);

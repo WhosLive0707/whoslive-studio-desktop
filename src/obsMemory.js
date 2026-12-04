@@ -1,5 +1,6 @@
 // Studio's memory report used to add up every obs64.exe on the PC, so a creator who also had OBS open
 // saw OBS's memory charged to Studio. Only the engine this app started (and the browser pages it spawned) counts.
+import { reportPriority } from "./engine/priority.js";
 
 const OBS_NAMES = new Set(["obs64.exe", "obs-browser-page.exe"]);
 
@@ -49,4 +50,16 @@ export function parseObsProcessCsv(csv) {
     rows.push({ name, pid, ppid: Number.isInteger(ppid) ? ppid : 0, mb: Math.round((Number.isFinite(bytes) ? bytes : 0) / (1024 * 1024)) });
   }
   return rows;
+}
+
+/** The memory report Studio polls: the app's processes, this app's OBS, and the priority that was actually applied. */
+export function memoryReportOf(procs, obs, priority) {
+  const safe = Array.isArray(procs) ? procs : [];
+  const o = obs && typeof obs === "object" ? obs : { obs64: 0, browserPages: 0, browserPageCount: 0 };
+  return {
+    procs: safe,
+    obs: o,
+    totalMb: safe.reduce((a, p) => a + (Number(p?.mb) || 0), 0) + (Number(o.obs64) || 0) + (Number(o.browserPages) || 0),
+    priority: reportPriority(priority),
+  };
 }

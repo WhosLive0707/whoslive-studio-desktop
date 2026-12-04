@@ -1,3 +1,5 @@
+import { withOverlayCap } from "./overlayPace.js";
+
 // Studio's sources as OBS inputs: which OBS source type, with which settings. Pure (tested without OBS).
 //
 // Studio sends sources in the engine's own small format (docs/native-engine.md, "Scene"), never OBS settings
@@ -141,13 +143,16 @@ export function toInput(src, canvas = { width: 1920, height: 1080 }) {
       const url = str(src.url, 2048);
       if (!httpUrl(url)) return null;
       const full = kind === "overlay";
+      const streamFps = int(canvas?.fps, 1, 60, 60);
+      const asked = int(src.fps, 1, 60, 30);
       return s({
-        url,
+        // An overlay is never sampled faster than the stream (frames above it never go out). The page reads `cap`.
+        url: full ? withOverlayCap(url, streamFps) : url,
         width: full ? canvas.width : int(src.width, 16, 7680, 1920),
         height: full ? canvas.height : int(src.height, 16, 4320, 1080),
         fps_custom: true,
         // Overlays draw at 30 (chat, alerts, text). Sampling the page faster only duplicates frames.
-        fps: int(src.fps, 1, 60, 30),
+        fps: full ? Math.min(asked, streamFps) : asked,
         // Transparent page background, like a StreamElements overlay in OBS.
         css: full ? "body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }" : str(src.css, 4000),
         shutdown: false,
