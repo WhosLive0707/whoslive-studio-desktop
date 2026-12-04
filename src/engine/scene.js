@@ -62,7 +62,8 @@ export function diffScene(prev, next) {
     else if (!sameType(old, input)) out.recreateInputs.push(input);
     else {
       const settings = changedSettings(old.settings, input.settings);
-      if (settings || old.audio !== input.audio) out.updateInputs.push({ id, settings: settings ?? {}, audio: input.audio });
+      const filtersChanged = JSON.stringify(old.filters ?? []) !== JSON.stringify(input.filters ?? []);
+      if (settings || filtersChanged || old.audio !== input.audio) out.updateInputs.push({ id, settings: settings ?? {}, audio: input.audio, ...(filtersChanged ? { filters: input.filters ?? [] } : {}) });
     }
   }
   const recreated = new Set(out.recreateInputs.map((i) => i.id));

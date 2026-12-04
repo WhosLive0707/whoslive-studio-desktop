@@ -127,8 +127,9 @@ app.whenReady().then(async () => {
     if (!near(at(48, 27), [255, 0, 255])) return fail("the overlay page isn't in the picture");
     if (!near(at(144, 27), [0x18, 0xc2, 0xb4])) return fail("the overlay page isn't see-through");
 
-    // Scene switches on the real OBS: a source the next scene doesn't show is parked (kept alive, muted, off
-    // monitoring) and reused when a scene shows it again, 20 times over, with no engine or source error.
+    // Scene switches on the real OBS: a display or color the next scene doesn't show is parked (kept alive, muted,
+    // off monitoring) and reused when a scene shows it again. Game capture and browser pages are not parked. 20
+    // switches, with no engine or source error.
     {
       const base = { canvas: { width: 1920, height: 1080, fps: 30 } };
       const a = { ...base, sources: [...sources, { id: "bg2", kind: "color", color: "#202020" }], layers: [...layers, { id: "L-bg2", source: "bg2", x: 0, y: 0, w: 480, h: 270 }] };

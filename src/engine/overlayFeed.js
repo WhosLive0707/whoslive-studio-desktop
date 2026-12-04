@@ -109,6 +109,38 @@ export class OverlayState {
   }
 }
 
+const PAGE = /^[mv]\d{1,2}$/;
+
+/**
+ * Which full-size pictures one overlay page has to decode. `null` when the page isn't known yet, or the scene hasn't
+ * said which layers this plane draws: the page then gets every picture, as before. `known` with an empty id set means
+ * this plane draws none of them (a chat plane shouldn't decode the background GIF).
+ */
+export function pagePictureUse(state, page) {
+  if (!PAGE.test(page ?? "")) return null;
+  const vertical = page[0] === "v";
+  const planesMsg = state.latest.get(vertical ? "vplanes" : "planes");
+  const sceneMsg = state.latest.get(vertical ? "vscene" : "scene");
+  const planes = planesMsg?.planes;
+  const scene = sceneMsg?.scene;
+  if (!planes || typeof planes !== "object" || !scene || typeof scene !== "object" || !Array.isArray(scene.layers)) return null;
+  const slot = planes[page.slice(1)];
+  if (!slot || typeof slot !== "object") return { known: true, ids: new Set(), top: false };
+  const want = new Set(Array.isArray(slot.layers) ? slot.layers.map((id) => String(id)) : []);
+  const ids = new Set(Array.isArray(slot.tracks) ? slot.tracks.filter((id) => typeof id === "string") : []);
+  for (const l of scene.layers) if (l && typeof l === "object" && want.has(String(l.id)) && typeof l.sourceId === "string") ids.add(l.sourceId);
+  return { known: true, ids, top: slot.top === true };
+}
+
+/** False when this page would decode a picture it never draws. Everything else still goes to every page. */
+export function pageWantsMessage(m, use) {
+  if (!use?.known) return true;
+  if (m?.type === "image" || m?.type === "source") return typeof m.id === "string" && use.ids.has(m.id);
+  // Stickers are drawn on the top plane only (the compositor's drawOverlays / camera stickers).
+  if (m?.type === "stickers") return use.top === true;
+  return true;
+}
+
 export class OverlayFeed {
   constructor({ log = () => void 0, fetchImpl = globalThis.fetch, onPage = () => void 0 } = {}) {
     this.log = log;
@@ -136,8 +168,10 @@ export class OverlayFeed {
       const wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
       server.on("upgrade", (req, socket, head) => {
         let ok = false;
+        let page = "";
         try {
           const u = new URL(req.url ?? "", "http://127.0.0.1");
+          page = u.searchParams.get("page") ?? "";
           ok = u.pathname === "/feed" && u.searchParams.get("key") === this.key && wss.clients.size < MAX_CLIENTS;
         } catch {
           ok = false;
@@ -148,6 +182,8 @@ export class OverlayFeed {
           return;
         }
         wss.handleUpgrade(req, socket, head, (ws) => {
+          if (PAGE.test(page)) ws.page = page;
+          ws.picSeen = new Set();
           ws.on("message", (d, binary) => {
             if (binary) return;
             let m;
@@ -156,13 +192,17 @@ export class OverlayFeed {
             } catch {
               return;
             }
-            const page = typeof m?.page === "string" ? m.page : typeof m?.from === "string" ? m.from : "";
-            if (!/^[mv]\d{1,2}$/.test(page)) return;
-            if (m.type === "hello") ws.page = page;
-            else if (m.type !== "rtc" || ws.page !== page) return;
+            const from = typeof m?.page === "string" ? m.page : typeof m?.from === "string" ? m.from : "";
+            if (!PAGE.test(from)) return;
+            if (m.type === "hello") ws.page = from;
+            else if (m.type === "pace") {
+              const fps = Math.round(Number(m.fps));
+              if (ws.page === from && fps >= 1 && fps <= 30) this.onPage({ type: "pace", page: from, fps });
+              return;
+            } else if (m.type !== "rtc" || ws.page !== from) return;
             this.onPage(m);
           });
-          for (const m of this.state.replay()) this.sendTo(ws, m);
+          for (const m of this.state.replay()) this.deliver(ws, m);
         });
       });
       server.once("error", reject);
@@ -240,11 +280,51 @@ export class OverlayFeed {
     ws.send(s);
   }
 
+  /** One message, to one page: pictures and stickers a plane doesn't draw are not sent, so it doesn't decode them. */
+  deliver(ws, m) {
+    if (m?.type === "rtc") {
+      if (ws.page === m.to) this.sendTo(ws, m);
+      return;
+    }
+    if (!pageWantsMessage(m, pagePictureUse(this.state, ws.page))) return;
+    this.sendTo(ws, m);
+    this.sawPicture(ws, m);
+  }
+
+  sawPicture(ws, m) {
+    if (!ws.picSeen) return;
+    if ((m?.type === "image" || m?.type === "source") && typeof m.id === "string") ws.picSeen.add(`${m.type}:${m.id}`);
+    else if (m?.type === "stickers" && m.spot != null) ws.picSeen.add(`stickers:${m.spot}`);
+  }
+
+  /** A plane that just gained a layer gets the picture it missed; one that already has it isn't sent it again. */
+  sendMissingPictures(ws) {
+    const use = pagePictureUse(this.state, ws.page);
+    if (!use?.known || !ws.picSeen) return;
+    for (const m of this.state.images.values()) {
+      const k = `${m.type}:${m.id}`;
+      if (!use.ids.has(m.id) || ws.picSeen.has(k)) continue;
+      this.sendTo(ws, m);
+      ws.picSeen.add(k);
+    }
+    if (!use.top) return;
+    for (const m of this.state.stickers.values()) {
+      const k = `stickers:${m.spot}`;
+      if (ws.picSeen.has(k)) continue;
+      this.sendTo(ws, m);
+      ws.picSeen.add(k);
+    }
+  }
+
   /** One of Studio's compositor messages (or its side of a connection to one page). */
   post(m) {
     if (!this.state.take(m)) return;
     if (!this.wss) return;
-    for (const ws of this.wss.clients) if (m.type !== "rtc" || ws.page === m.to) this.sendTo(ws, m);
+    const catchUp = m.type === "planes" || m.type === "vplanes" || m.type === "scene" || m.type === "vscene";
+    for (const ws of this.wss.clients) {
+      this.deliver(ws, m);
+      if (catchUp) this.sendMissingPictures(ws);
+    }
   }
 
   stop() {

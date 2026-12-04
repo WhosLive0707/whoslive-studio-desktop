@@ -160,6 +160,9 @@ module.exports = {
       worker = null;
     },
     InitShutdownSequence() {},
+    SetBrowserAcceleration(on) {
+      log.push(["browser-hw", on === true]);
+    },
     OBS_settings_getVideoDevices: () => [{ id: "Cam Link 4K:\\\\?\\usb#1", description: "Cam Link 4K" }],
     OBS_settings_getInputAudioDevices: () => [{ id: "default", description: "Default" }, { id: "{0.0.1}.{mic}", description: "Shure MV7" }],
     OBS_settings_getOutputAudioDevices: () => [{ id: "default", description: "Default" }],
@@ -199,7 +202,12 @@ module.exports = {
     }),
   },
   VolmeterFactory: { create: () => ({ attach() {}, destroy() {} }) },
-  FilterFactory: { create: (id, name, s) => ({ id, name, settings: { ...s }, update(x) { Object.assign(this.settings, x); log.push(["filter", name, { ...this.settings }]); }, release() {} }) },
+  FilterFactory: {
+    create: (id, name, s) => {
+      log.push(["filter-add", name, id, { ...s }]);
+      return { id, name, settings: { ...s }, update(x) { Object.assign(this.settings, x); log.push(["filter", name, { ...this.settings }]); }, release() { log.push(["filter-release", name]); } };
+    },
+  },
   VideoEncoderFactory: {
     types: () => ["obs_x264", "obs_nvenc_h264_tex"],
     create: (id, name, settings) => ({ id, name, settings, lastError: "", release() {} }),
