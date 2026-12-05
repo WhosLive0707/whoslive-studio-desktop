@@ -7,12 +7,20 @@ on:
   push:
     branches: ["feature/native-engine", "feature/native-engine-*"]
   workflow_dispatch:
+    inputs:
+      bench:
+        description: Run the fps benchmark instead of the engine smoke test
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   engine:
+    # A dispatch with bench=true is the fps comparison (bench.yml cannot be started until that
+    # file is on the default branch). Every other run of this workflow is the smoke test, unchanged.
+    if: github.event_name != 'workflow_dispatch' || inputs.bench != 'true'
     runs-on: windows-2022
     timeout-minutes: 60
     defaults:
@@ -53,4 +61,34 @@ jobs:
         with:
           name: WhosLive-Studio-Dev-Setup-native-engine
           path: release/WhosLive-Studio-Dev-Setup.exe
+          retention-days: 14
+
+  # Same measurement as .github/workflows/bench.yml. That file cannot be dispatched until it is on the
+  # default branch (main). This job is how a branch runs it without publishing anything.
+  bench:
+    if: github.event_name == 'workflow_dispatch' && inputs.bench == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Check the harness
+        run: node --test tests/bench/rtmp.test.mjs tests/bench/summary.test.mjs
+      - name: Run the benchmark
+        run: node scripts/bench/run.mjs --seconds 180 --encoder x264
+      - name: Summary
+        if: always()
+        run: cat bench-out/summary.md || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-results
+          path: bench-out
           retention-days: 14
