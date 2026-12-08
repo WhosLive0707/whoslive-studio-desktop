@@ -85,6 +85,8 @@ if (hello?.trusted) {
             circleMask: true,
             maxOverlayPlanes: 2,
             overlayIdleFps: true,
+            record: true,
+            clips: true,
             outputWindow: true,
           },
           /** preview(rect, show, "vertical") shows the vertical picture's own canvas in Studio's 9:16 tile. */
@@ -104,6 +106,18 @@ if (hello?.trusted) {
             reconnect: (url, canvas) => engineCall("reconnectStream", { url, canvas }),
             stop: (canvas) => engineCall("stopStream", { canvas })
           },
+          /** Record (capabilities.record): OBS records the main picture to an MP4 in Videos\WhosLive Studio, on its own
+           *  encoder, live or not. start resolves { ok, encoder, startedAt } once it's recording (with already: true
+           *  if it was: Studio reloaded mid-recording); stop resolves with { file, seconds } once the file is finished. Every start and stop, including one OBS makes on its own (a full disk), also arrives as
+           *  the "recording" event ({ state: "started", startedAt } / { state: "stopped", file, seconds, error? }). */
+          record: {
+            start: () => engineCall("startRecording"),
+            stop: () => engineCall("stopRecording")
+          },
+          /** Clip (capabilities.clips): while the main picture is live, saves its last 30 seconds to an MP4 in the same
+           *  folder; resolves with { file, seconds }. The "clips" event says when clipping is ready ({ ready: true })
+           *  and when it stops ({ ready: false }). */
+          clip: () => engineCall("saveClip"),
           /** The vertical picture in a window of its own, "WhosLive Output (TikTok)", for TikTok LIVE Studio's Window
            *  capture (capabilities.outputWindow). OBS draws it there: the same picture the engine streams, and it stays
            *  while the window is open, live or not, even if Studio takes the vertical picture away (setVerticalScene
@@ -115,6 +129,8 @@ if (hello?.trusted) {
             close: () => ipcRenderer.invoke("engine:outputWindow", { open: false }),
             isOpen: () => ipcRenderer.invoke("engine:outputWindow", { query: true })
           },
+          /** Shows a saved recording or clip in File Explorer (files in the recordings folder only). */
+          showFile: (file) => ipcRenderer.invoke("engine:showFile", String(file ?? "")),
           /** Studio's overlays on the engine's stream (src/engine/overlayFeed.js): where the overlay page connects
            *  ({ port, key }), and the compositor's messages for it (pictures as ArrayBuffers). */
           overlay: {
@@ -122,7 +138,7 @@ if (hello?.trusted) {
             post: (msg) => ipcRenderer.send("engine:overlay", msg)
           },
           /** Events: open, relay, closed, format, output, stats, levels, encoder-failed, source-error, crashed,
-           *  output-window. */
+           *  recording, clips, output-window. */
           onEvent: (fn) => {
             if (typeof fn !== "function") return () => void 0;
             engineFns.add(fn);

@@ -14,6 +14,7 @@ import { itemTransform, levelToFactor, sameTransform, smoothFactor } from "./lay
 import { circlePng } from "./maskImage.js";
 import { materializeSource, winMediaDir } from "./mediaFiles.js";
 import { diffScene, emptyDiff, planScene } from "./scene.js";
+import { CLIP_NAME, CLIP_SECONDS, RECORDING_FORMAT, RECORDING_MUXER, RECORDING_NAME, recordingError, recordingKbps } from "./recording.js";
 import { RelayLink } from "./relay.js";
 import { AUDIO_ONLY } from "./sources.js";
 import { beginEnginePriority } from "./priority.js";
@@ -45,6 +46,7 @@ const st = {
   osn: null,
   dir: "",
   ctx: null, // the program's video context
+  mainOut: null, // the size the program's context puts out ({ width, height }): a stream can scale it down
   scene: null,
   transition: null,
   plan: null,
@@ -60,6 +62,11 @@ const st = {
   progs: new Map(), // program source id -> { scene, blur, items }
   outs: new Map(), // "main" | "vertical" -> { streaming, encoder, service, link, info, kbps, url, stopping }
   audioTrack: null,
+  recordings: "", // the folder Record and Clip save to (the app's Videos\WhosLive Studio), from init
+  rec: null, // Record: { out, encoder, info, startedAt, started, startPromise, stopped, stopping, stopPromise }
+  recFailedEncoders: [], // encoders a recording failed on (kept apart from the stream's: a busy GPU can still stream)
+  restoreCanvas: false, // a stream ended mid-recording: the canvas goes back to its own size when the recording ends
+  clip: null, // Clip, while the main picture is live: { rb, holder, out, running, saving }
   filters: new Map(), // layer id -> opacity filter
   volmeters: new Map(), // studio id -> IVolmeter
   faders: new Map(), // studio id -> { fader, input }: how a source's volume is set (see setVolume)
@@ -143,7 +150,8 @@ function raisePriority(osn) {
   }
 }
 
-function init({ dir, appData, version }) {
+function init({ dir, appData, version, recordings }) {
+  if (typeof recordings === "string" && recordings) st.recordings = recordings;
   if (st.osn) return { ready: true, encoders: st.osn.VideoEncoderFactory.types(), priority: st.priority };
   st.dir = dir;
   st.appData = typeof appData === "string" ? appData : "";
@@ -280,7 +288,9 @@ function initError(code) {
   return `The engine couldn't start (code ${code}).`;
 }
 
-function shutdown() {
+async function shutdown() {
+  // A recording is finished first, so its file is complete (the app gives the engine a few seconds to exit).
+  if (st.rec) await Promise.race([stopRecording().catch(() => undefined), new Promise((r) => setTimeout(r, 3000))]);
   for (const t of st.timers) clearInterval(t);
   st.timers = [];
   clearTimeout(st.browser.timer);
@@ -327,6 +337,7 @@ function setCanvas(c, outSize) {
 }
 
 function setCanvasOf(ctx, { width, height, fps }, outSize) {
+  if (ctx === st.ctx) st.mainOut = { width: outSize?.width ?? width, height: outSize?.height ?? height };
   ctx.video = {
     fpsNum: fps,
     fpsDen: 1,
@@ -481,8 +492,9 @@ function setScene(scene) {
   const next = planScene(prepareScene(scene));
   const canvasChanged = !st.plan || st.plan.canvas.width !== next.canvas.width || st.plan.canvas.height !== next.canvas.height || st.plan.canvas.fps !== next.canvas.fps;
   if (canvasChanged) {
-    // A live stream keeps the picture it started with (the platforms need one resolution).
-    if (st.outs.has("main")) next.canvas = st.plan?.canvas ?? next.canvas;
+    // A live stream keeps the picture it started with (the platforms need one resolution); so does a recording (one
+    // size per file). The new size applies on the next scene once both are done.
+    if (st.outs.has("main") || (st.rec && st.plan)) next.canvas = st.plan?.canvas ?? next.canvas;
     else setCanvas(next.canvas);
   }
   let changed = syncInputs(wanted(st.plan, st.vplan), wanted(next, st.vplan));
@@ -1227,8 +1239,12 @@ async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, 
   const plan = canvas === "vertical" ? st.vplan : st.plan;
   const ctx = canvas === "vertical" ? st.vctx : st.ctx;
   const cv = plan?.canvas ?? (canvas === "vertical" ? { width: 1080, height: 1920, fps: 30 } : NO_CANVAS);
-  // The stream's own size (a 1440p canvas can stream 1080p); OBS scales it on the GPU.
-  if (width && height && (width !== cv.width || height !== cv.height)) setCanvasOf(ctx, cv, { width, height });
+  // The stream's own size (a 1440p canvas can stream 1080p); OBS scales it on the GPU. Not while recording: the
+  // recording's picture can't change size mid-file (OBS too keeps one output size while anything records), so the
+  // stream goes out at the size the recording has.
+  const keepSize = canvas === "main" && !!st.rec;
+  if (!keepSize && width && height && (width !== cv.width || height !== cv.height)) setCanvasOf(ctx, cv, { width, height });
+  const size = keepSize ? (st.mainOut ?? cv) : { width: width ?? cv.width, height: height ?? cv.height };
   const link = new RelayLink({ ffmpeg: path.join(st.dir, "ffmpeg.exe"), url, kbps, log });
   const out = { canvas, link, info: encoderInfo(enc.id), kbps, url, stopping: false, streaming: null, encoder: null, service: null, startedAt: Date.now() };
   st.outs.set(canvas, out);
@@ -1238,8 +1254,12 @@ async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, 
     stopOutput(false, out);
     if (st.outs.get(canvas) === out) {
       st.outs.delete(canvas);
-      // Back to the canvas's own size (a stream may have been scaled down).
-      if (plan) setCanvasOf(ctx, plan.canvas);
+      // Back to the canvas's own size (a stream may have been scaled down); with a recording running, once it ends.
+      if (plan && canvas === "main" && st.rec) st.restoreCanvas = true;
+      else if (plan) {
+        if (canvas === "main") st.restoreCanvas = false;
+        setCanvasOf(ctx, plan.canvas);
+      }
     }
     emitFor(canvas, "closed", info);
   });
@@ -1247,6 +1267,7 @@ async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, 
     try {
       out.streaming.start();
       emitFor(canvas, "open", { encoder: out.info });
+      startClips(out);
     } catch (e) {
       log("output", "error", e?.message ?? e);
       link.shut(4500, "The engine couldn't start the stream");
@@ -1256,10 +1277,7 @@ async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, 
     out.encoder = osn.VideoEncoderFactory.create(enc.id, canvas === "vertical" ? "wl-video-vertical" : "wl-video", encoderSettings(enc.id, { kbps }));
     if (out.encoder.lastError) throw new Error(out.encoder.lastError);
     // One sound for both pictures: the engine mixes once.
-    if (!st.audioTrack) {
-      st.audioTrack = osn.AudioTrackFactory.create(Math.max(64, Math.min(320, audioKbps)), "wl-stream");
-      osn.AudioTrackFactory.setAtIndex(st.audioTrack, 1);
-    }
+    ensureAudioTrack(audioKbps);
     const s = osn.AdvancedStreamingFactory.create();
     s.video = ctx;
     s.videoEncoder = out.encoder;
@@ -1289,7 +1307,7 @@ async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, 
     await link.prepare();
     if (st.outs.get(canvas) !== out || out.stopping || !out.service) throw new Error("The stream was stopped while starting");
     out.service.update({ server: link.rtmp.server, key: link.rtmp.key, use_auth: false, bwtest: false });
-    emitFor(canvas, "format", { encoder: out.info, kbps, width: width ?? cv.width, height: height ?? cv.height, fps: cv.fps });
+    emitFor(canvas, "format", { encoder: out.info, kbps, width: size.width, height: size.height, fps: cv.fps });
     link.connect();
     return { encoder: out.info };
   } catch (e) {
@@ -1316,6 +1334,8 @@ function onSignal(out, sig) {
 
 function stopOutput(force, out) {
   if (!out) return;
+  // Clip runs on this stream's encoder: it goes first, before that encoder is released.
+  if (st.clip?.out === out) stopClips("The stream ended, so the clip couldn't be saved.");
   out.stopping = true;
   try {
     out.streaming?.stop(force);
@@ -1359,6 +1379,348 @@ async function reconnectStream({ url, canvas: which }) {
     st.outs.delete(canvas);
   }
   return startStream({ url, kbps, reconnect: true, canvas });
+}
+
+/* ---------------- Record and Clip (recording.js) ---------------- */
+
+/** Track 1, the sound the stream and a recording share (made by whichever starts first). */
+function ensureAudioTrack(kbps = 160) {
+  if (st.audioTrack) return;
+  st.audioTrack = st.osn.AudioTrackFactory.create(Math.max(64, Math.min(320, kbps)), "wl-stream");
+  st.osn.AudioTrackFactory.setAtIndex(st.audioTrack, 1);
+}
+
+function recordingsDir() {
+  if (!st.recordings) throw new Error("There's no folder to save recordings to.");
+  mkdirSync(st.recordings, { recursive: true });
+  return st.recordings;
+}
+
+const recSeconds = (rec) => Math.max(0, Math.round((Date.now() - rec.startedAt) / 1000));
+function lastFileOf(o) {
+  try {
+    return String(o?.lastFile?.() ?? "");
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Record: the main picture to an MP4 on its own encoder. Resolves { ok, encoder, startedAt } once OBS says it started.
+ * Already recording (Studio reloaded mid-recording): the same, with `already`, so Studio shows it and can stop it.
+ */
+function startRecording() {
+  const cur = st.rec;
+  if (cur?.stopping) throw new Error("The last recording is still being saved.");
+  if (cur?.startPromise && cur.started) return cur.startPromise;
+  if (cur) return { ok: true, already: true, encoder: cur.info, startedAt: cur.startedAt };
+  if (!st.plan) throw new Error("There's nothing to record yet.");
+  const osn = st.osn;
+  const dir = recordingsDir();
+  const enc = pickEncoder(osn.VideoEncoderFactory.types(), { failed: [...st.failedEncoders, ...st.recFailedEncoders] });
+  if (!enc) throw new Error("No video encoder is available on this PC.");
+  ensureAudioTrack();
+  // Its bitrate from the size the picture is recorded at (the stream's size, if a live stream scaled it down).
+  const cv = st.plan.canvas;
+  const kbps = recordingKbps({ width: st.mainOut?.width ?? cv.width, height: st.mainOut?.height ?? cv.height, fps: cv.fps });
+  const encoder = osn.VideoEncoderFactory.create(enc.id, "wl-record-video", encoderSettings(enc.id, { kbps }));
+  if (encoder.lastError) {
+    const why = encoder.lastError;
+    try {
+      encoder.release();
+    } catch {
+      /* gone */
+    }
+    throw new Error(why);
+  }
+  const out = osn.AdvancedRecordingFactory.create();
+  out.path = dir;
+  out.format = RECORDING_FORMAT;
+  out.muxerSettings = RECORDING_MUXER;
+  out.fileFormat = RECORDING_NAME;
+  out.overwrite = false;
+  out.noSpace = false;
+  out.video = st.ctx;
+  out.mixer = 1; // track 1: the stream's sound
+  out.useStreamEncoders = false;
+  out.videoEncoder = encoder;
+  const rec = { out, encoder, info: encoderInfo(enc.id), startedAt: Date.now(), started: null, startPromise: null, stopped: null, stopping: false, stopPromise: null };
+  st.rec = rec;
+  rec.startPromise = new Promise((resolve, reject) => {
+    const t = setTimeout(() => {
+      rec.started = null;
+      dropRecording(rec, true);
+      reject(new Error("The recording didn't start. Try again."));
+    }, 10_000);
+    rec.started = (err) => {
+      clearTimeout(t);
+      if (err) reject(err);
+      else resolve({ ok: true, encoder: rec.info, startedAt: rec.startedAt });
+    };
+    out.signalHandler = (sig) => onRecordingSignal(rec, sig);
+    try {
+      out.start();
+    } catch (e) {
+      clearTimeout(t);
+      rec.started = null;
+      dropRecording(rec, true);
+      reject(e);
+    }
+  });
+  return rec.startPromise;
+}
+
+function onRecordingSignal(rec, sig) {
+  // A late signal from a recording that's already finished (or gave up starting) changes nothing.
+  if (rec.dropped) return;
+  const s = sig?.signal;
+  if (s === "start") {
+    rec.startedAt = Date.now();
+    const f = rec.started;
+    rec.started = null;
+    f?.(null);
+    emit("recording", { state: "started", encoder: rec.info, startedAt: rec.startedAt });
+    return;
+  }
+  if (s !== "stop") return;
+  const code = Number(sig?.code ?? 0);
+  const error = code !== 0 ? recordingError(sig) : "";
+  if (error) log("recording", "error", `stopped (${code}) ${sig?.error ?? ""}`);
+  // The encoder failed (a busy or outdated GPU encoder): the next recording uses the next one, like OBS falls back.
+  if ((code === -8 || code === -65) && !st.recFailedEncoders.includes(rec.info.id)) st.recFailedEncoders.push(rec.info.id);
+  const result = { state: "stopped", file: lastFileOf(rec.out), seconds: recSeconds(rec), ...(error ? { error } : {}) };
+  const startWait = rec.started;
+  rec.started = null;
+  startWait?.(new Error(error || "The recording didn't start."));
+  const stopWait = rec.stopped;
+  rec.stopped = null;
+  dropRecording(rec, false);
+  stopWait?.(result);
+  if (!startWait) emit("recording", result);
+}
+
+/** Stop recording: resolves with { state: "stopped", file, seconds } once OBS has finished the file. */
+function stopRecording() {
+  const rec = st.rec;
+  if (!rec) {
+    // Nothing recording here (the engine restarted after a crash): Studio still hears a stop, so it never waits on one.
+    const none = { state: "stopped", file: "", seconds: 0 };
+    emit("recording", none);
+    return Promise.resolve(none);
+  }
+  if (rec.stopPromise) return rec.stopPromise;
+  rec.stopping = true;
+  rec.stopPromise = new Promise((resolve) => {
+    // OBS never answered: stop it hard, and say what's there.
+    const t = setTimeout(() => {
+      rec.stopped = null;
+      try {
+        rec.out.stop(true);
+      } catch {
+        /* already stopped */
+      }
+      const result = { state: "stopped", file: lastFileOf(rec.out), seconds: recSeconds(rec), error: "The recording took too long to finish. What was recorded is saved." };
+      dropRecording(rec, false);
+      emit("recording", result);
+      resolve(result);
+    }, 20_000);
+    rec.stopped = (r) => {
+      clearTimeout(t);
+      resolve(r);
+    };
+    try {
+      rec.out.stop();
+    } catch (e) {
+      clearTimeout(t);
+      rec.stopped = null;
+      const result = { state: "stopped", file: lastFileOf(rec.out), seconds: recSeconds(rec), error: String(e?.message ?? e).slice(0, 200) };
+      dropRecording(rec, false);
+      emit("recording", result);
+      resolve(result);
+    }
+  });
+  return rec.stopPromise;
+}
+
+function dropRecording(rec, force) {
+  if (rec.dropped) return;
+  rec.dropped = true;
+  if (st.rec === rec) st.rec = null;
+  if (force) {
+    try {
+      rec.out.stop(true);
+    } catch {
+      /* not running */
+    }
+  }
+  try {
+    st.osn.AdvancedRecordingFactory.destroy(rec.out);
+  } catch {
+    /* gone */
+  }
+  try {
+    rec.encoder.release();
+  } catch {
+    /* gone */
+  }
+  // A stream that ended mid-recording left the canvas at the stream's size: back to its own size now.
+  if (st.restoreCanvas && !st.rec && !st.outs.has("main")) {
+    st.restoreCanvas = false;
+    if (st.plan) setCanvas(st.plan.canvas);
+  }
+}
+
+/**
+ * Clip: OBS's replay buffer on the main stream's encoder, from the moment it's live. A recording that's never started
+ * hands the replay buffer that encoder (obs-studio-node takes a replay buffer's encoder from a recording).
+ */
+function startClips(out) {
+  if (out.canvas !== "main" || st.clip || !st.recordings || !out.streaming) return;
+  const osn = st.osn;
+  let holder = null;
+  let rb = null;
+  try {
+    const dir = recordingsDir();
+    holder = osn.AdvancedRecordingFactory.create();
+    holder.path = dir;
+    holder.format = RECORDING_FORMAT;
+    holder.video = st.ctx;
+    holder.mixer = 1;
+    holder.useStreamEncoders = true;
+    holder.streaming = out.streaming;
+    rb = osn.AdvancedReplayBufferFactory.create();
+    rb.path = dir;
+    rb.format = RECORDING_FORMAT;
+    rb.fileFormat = CLIP_NAME;
+    rb.prefix = "";
+    rb.suffix = "";
+    rb.overwrite = false;
+    rb.noSpace = false;
+    rb.video = st.ctx;
+    rb.duration = CLIP_SECONDS;
+    rb.mixer = 1;
+    rb.usesStream = true;
+    rb.streaming = out.streaming;
+    rb.recording = holder;
+    const clip = { rb, holder, out, running: false, saving: null };
+    rb.signalHandler = (sig) => onClipSignal(clip, sig);
+    st.clip = clip;
+    rb.start();
+  } catch (e) {
+    log("clips", "error", e?.message ?? e);
+    if (st.clip) stopClips();
+    else {
+      try {
+        if (rb) osn.AdvancedReplayBufferFactory.destroy(rb);
+        if (holder) osn.AdvancedRecordingFactory.destroy(holder);
+      } catch {
+        /* gone */
+      }
+    }
+  }
+}
+
+function onClipSignal(clip, sig) {
+  const s = sig?.signal;
+  if (s === "start") {
+    clip.running = true;
+    if (st.clip === clip) emit("clips", { ready: true, seconds: CLIP_SECONDS });
+    return;
+  }
+  if (s === "wrote") {
+    const w = clip.saving;
+    clip.saving = null;
+    w?.resolve({ ok: true, file: lastFileOf(clip.rb), seconds: CLIP_SECONDS });
+    return;
+  }
+  if (s === "writing_error") {
+    const w = clip.saving;
+    clip.saving = null;
+    w?.reject(new Error(sig?.error ? `The clip couldn't be saved: ${String(sig.error).slice(0, 200)}` : "The clip couldn't be saved."));
+    return;
+  }
+  if (s === "stop") {
+    clip.running = false;
+    if (Number(sig?.code ?? 0) !== 0) log("clips", "error", `replay buffer stopped (${sig.code}) ${sig.error ?? ""}`);
+    const w = clip.saving;
+    clip.saving = null;
+    w?.reject(new Error("The clip couldn't be saved."));
+    if (st.clip === clip) stopClips();
+  }
+}
+
+/** Save the last CLIP_SECONDS: resolves with { ok, file, seconds } once the file is written. */
+function saveClip() {
+  const clip = st.clip;
+  if (!clip || !clip.running) throw new Error("Clips work while you're live.");
+  if (clip.saving) return clip.saving.promise;
+  let resolve;
+  let reject;
+  const promise = new Promise((a, b) => {
+    resolve = a;
+    reject = b;
+  });
+  // OBS says "wrote" once the file is written. Should that signal not come, the replay buffer's last file changing to
+  // a new file on disk says the same (OBS only gives it once the file is finished).
+  const before = lastFileOf(clip.rb);
+  const poll = setInterval(() => {
+    const file = lastFileOf(clip.rb);
+    if (file && file !== before && existsSync(file)) clip.saving?.resolve({ ok: true, file, seconds: CLIP_SECONDS });
+  }, 1000);
+  const t = setTimeout(() => {
+    clearInterval(poll);
+    if (clip.saving?.promise === promise) clip.saving = null;
+    reject(new Error("The clip took too long to save. Try again."));
+  }, 15_000);
+  const done = () => {
+    clearTimeout(t);
+    clearInterval(poll);
+    if (clip.saving?.promise === promise) clip.saving = null;
+  };
+  clip.saving = {
+    promise,
+    resolve: (v) => {
+      done();
+      resolve(v);
+    },
+    reject: (e) => {
+      done();
+      reject(e);
+    },
+  };
+  try {
+    clip.rb.save();
+  } catch (e) {
+    const w = clip.saving;
+    clip.saving = null;
+    w.reject(e);
+  }
+  return promise;
+}
+
+function stopClips(why = "The clip couldn't be saved.") {
+  const clip = st.clip;
+  if (!clip) return;
+  st.clip = null;
+  try {
+    clip.rb.stop(true);
+  } catch {
+    /* not running */
+  }
+  try {
+    st.osn.AdvancedReplayBufferFactory.destroy(clip.rb);
+  } catch {
+    /* gone */
+  }
+  try {
+    st.osn.AdvancedRecordingFactory.destroy(clip.holder);
+  } catch {
+    /* gone */
+  }
+  const w = clip.saving;
+  clip.saving = null;
+  w?.reject(new Error(why));
+  emit("clips", { ready: false });
 }
 
 /* ---------------- stats ---------------- */
@@ -1600,6 +1962,9 @@ const HANDLERS = {
   startStream: need(startStream),
   stopStream: need(stopStream),
   reconnectStream: need(reconnectStream),
+  startRecording: need(startRecording),
+  stopRecording: need(stopRecording),
+  saveClip: need(saveClip),
   setOverlayPace: need(setOverlayPace),
   describe: need(describe),
   debug: need(debug),

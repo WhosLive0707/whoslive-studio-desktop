@@ -145,6 +145,96 @@ class Streaming {
   }
 }
 
+// OBS's file outputs: the file name from fileFormat (OBS's %CCYY-style codes, fixed digits here), unique per file.
+let files = 0;
+function fileName(o) {
+  const name = String(o.fileFormat || "file").replace(/%[A-Za-z]+/g, "00") + ` ${++files}`;
+  return require("node:path").join(o.path, `${name}.${o.format || "mp4"}`);
+}
+
+// AdvancedRecording: start/stop signals like OBS; the file is written when it stops. MOCK_REC_FAIL=<code>: OBS stops it
+// on its own a moment after it starts, with that code (-7 disk full, -8 encoder error).
+class Recording {
+  constructor() {
+    this.path = "";
+    this.format = "";
+    this.fileFormat = "";
+    this.muxerSettings = "";
+    this.mixer = 0;
+    this.useStreamEncoders = false;
+    this.videoEncoder = null;
+    this.streaming = null;
+    this.video = null;
+    this.active = false;
+    this.file = "";
+  }
+  start() {
+    this.active = true;
+    this.file = fileName(this);
+    log.push(["rec-start", { path: this.path, format: this.format, fileFormat: this.fileFormat, muxerSettings: this.muxerSettings, mixer: this.mixer, useStreamEncoders: this.useStreamEncoders, encoder: this.videoEncoder?.name ?? null, encoderId: this.videoEncoder?.id ?? null, settings: this.videoEncoder?.settings ?? null, video: this.video?.vid ?? null }]);
+    setTimeout(() => this.signalHandler?.({ type: "recording", signal: "start", code: 0 }), 5);
+    const failCode = Number(process.env.MOCK_REC_FAIL || 0);
+    if (failCode) setTimeout(() => this.finish(failCode, failCode === -7 ? "No space left" : "Encoder error"), 60);
+  }
+  stop(force) {
+    log.push(["rec-stop", force === true]);
+    setTimeout(() => this.finish(0, ""), 10);
+  }
+  finish(code, error) {
+    if (!this.active) return;
+    this.active = false;
+    fs.writeFileSync(this.file, "mp4");
+    this.signalHandler?.({ type: "recording", signal: "stop", code, error });
+  }
+  lastFile() {
+    return this.file;
+  }
+}
+
+// AdvancedReplayBuffer: save() writes the last `duration` seconds to a new file, then signals "writing" and "wrote".
+// MOCK_RB_NO_WROTE: no "wrote" signal (the file still appears, and lastFile gives it).
+class ReplayBuffer {
+  constructor() {
+    this.path = "";
+    this.format = "";
+    this.fileFormat = "";
+    this.prefix = "Replay";
+    this.suffix = "";
+    this.duration = 20;
+    this.mixer = 0;
+    this.usesStream = false;
+    this.streaming = null;
+    this.recording = null;
+    this.video = null;
+    this.active = false;
+    this.file = "";
+  }
+  start() {
+    this.active = true;
+    log.push(["rb-start", { path: this.path, format: this.format, fileFormat: this.fileFormat, prefix: this.prefix, suffix: this.suffix, duration: this.duration, mixer: this.mixer, usesStream: this.usesStream, sharesStream: !!this.streaming && this.recording?.streaming === this.streaming && this.recording?.useStreamEncoders === true, video: this.video?.vid ?? null }]);
+    setTimeout(() => this.signalHandler?.({ type: "replay-buffer", signal: "start", code: 0 }), 5);
+  }
+  save() {
+    log.push(["rb-save"]);
+    if (!this.active) throw new Error("replay buffer isn't running");
+    setTimeout(() => this.signalHandler?.({ type: "replay-buffer", signal: "writing", code: 0 }), 5);
+    setTimeout(() => {
+      this.file = fileName(this);
+      fs.writeFileSync(this.file, "mp4");
+      if (!process.env.MOCK_RB_NO_WROTE) this.signalHandler?.({ type: "replay-buffer", signal: "wrote", code: 0 });
+    }, 30);
+  }
+  stop(force) {
+    log.push(["rb-stop", force === true]);
+    if (!this.active) return;
+    this.active = false;
+    setTimeout(() => this.signalHandler?.({ type: "replay-buffer", signal: "stop", code: 0 }), 5);
+  }
+  lastFile() {
+    return this.file;
+  }
+}
+
 module.exports = {
   __log: log,
   IPC: { host() {}, disconnect() {} },
@@ -196,7 +286,22 @@ module.exports = {
     OBS_content_resizeDisplay: (n, w, h) => log.push(["resize", n, w, h]),
     OBS_content_destroyDisplay: (n) => log.push(["display-destroy", n]),
   },
-  VideoFactory: { create: () => ({ vid: ++videos, video: null, skippedFrames: 0, encodedFrames: 0, destroy() { log.push(["video-destroy"]); } }) },
+  // A video context; setting its video (canvas and output size) is logged as ["video-set", vid, base w, base h, out w, out h].
+  VideoFactory: {
+    create: () => {
+      const v = { vid: ++videos, _video: null, skippedFrames: 0, encodedFrames: 0, destroy() { log.push(["video-destroy"]); } };
+      Object.defineProperty(v, "video", {
+        get() {
+          return this._video;
+        },
+        set(x) {
+          this._video = x;
+          log.push(["video-set", this.vid, x.baseWidth, x.baseHeight, x.outputWidth, x.outputHeight]);
+        },
+      });
+      return v;
+    },
+  },
   SceneFactory: { create: (n) => new Scene(n), createPrivate: (n) => new Scene(n, true) },
   TransitionFactory: { create: () => ({ set() {}, release() {} }) },
   Global: { setOutputSource: (ch, src) => log.push(["output-source", ch, src?.name ?? null]), cpuPercentage: 3.2, currentFrameRate: 60, averageFrameRenderTime: 1.1, laggedFrames: 0 },
@@ -261,9 +366,26 @@ module.exports = {
   },
   VideoEncoderFactory: {
     types: () => ["obs_x264", "obs_nvenc_h264_tex"],
-    create: (id, name, settings) => ({ id, name, settings, lastError: "", release() {} }),
+    create: (id, name, settings) => {
+      log.push(["encoder", id, name]);
+      return { id, name, settings, lastError: "", release() { log.push(["encoder-release", name]); } };
+    },
   },
-  AudioTrackFactory: { create: (b, n) => ({ bitrate: b, name: n }), setAtIndex() {} },
+  AudioTrackFactory: {
+    create: (b, n) => {
+      log.push(["audio-track", b, n]);
+      return { bitrate: b, name: n };
+    },
+    setAtIndex: (t, i) => log.push(["audio-track-at", t?.name ?? null, i]),
+  },
+  AdvancedRecordingFactory: {
+    create: () => new Recording(),
+    destroy: (r) => log.push(["rec-destroy", r.active]),
+  },
+  AdvancedReplayBufferFactory: {
+    create: () => new ReplayBuffer(),
+    destroy: (r) => log.push(["rb-destroy", r.active]),
+  },
   AdvancedStreamingFactory: { create: () => new Streaming(), destroy() {} },
   ServiceFactory: { create: (id, n, s) => ({ id, settings: { ...s }, update(x) { Object.assign(this.settings, x); } }), destroy() {} },
   DelayFactory: { create: () => ({}) },

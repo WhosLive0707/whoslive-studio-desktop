@@ -3,16 +3,23 @@
 // window, streams with x264 (CI machines have no GPU encoder) to a stand-in relay on this machine for 8 seconds,
 // ends it the way Studio does, and checks with ffprobe that the relay got real H.264 + AAC in Matroska. Studio's
 // overlays: a see-through overlay page (overlayFeed.js, with a stand-in for Studio's compositor script) is on top, and
-// the stream's picture must show it over the scene.
+// the stream's picture must show it over the scene. The vertical picture: streamed next to the main one for 90 s (past
+// the minute mark), both checked for picture and sound the whole way through, with no gap and no black. The output
+// window for TikTok LIVE Studio: OBS draws the vertical picture into it, it's listed for window capture, and it keeps
+// the picture while open. Record and
+// Clip: a recording across a stream and a clip of it, each checked with ffprobe as an H.264 + AAC MP4 showing the
+// scene, then deleted.
 // Exit code 0 is a pass. Never points at a real relay or platform.
-import { app, BrowserWindow } from "electron";
+import { app, BrowserWindow, desktopCapturer } from "electron";
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { WebSocketServer } from "ws";
-import { EngineClient, engineAvailable, engineDir } from "../src/engine/client.js";
+import { EngineClient, engineAvailable, engineDir, recordingsDir } from "../src/engine/client.js";
 import { OverlayFeed } from "../src/engine/overlayFeed.js";
+import { OUTPUT_TITLE } from "../src/outputPlace.js";
+import { OutputWindow } from "../src/outputWindow.js";
 
 /** A stand-in for Studio's compositor script: once Studio's scene arrives, magenta over the top-left quarter. */
 const FAKE_COMPOSITOR = `let c = null;
@@ -193,26 +200,146 @@ app.whenReady().then(async () => {
         vgot.chunks.push(Buffer.from(d));
       });
     });
+    // Both pictures live together, as when a streamer goes live on a horizontal and a vertical platform, for 90 s: past
+    // the minute mark (a vertical picture once went black after about a minute live) and past a parked-source sweep.
+    const LONG_S = 90;
+    const longFrom = events.length;
+    const longErrs = engineErrors.length;
+    Object.assign(got, { bytes: 0, chunks: [], ended: false });
+    await client.call("startStream", { url: `ws://127.0.0.1:${wss.address().port}/ingest?t=smoke-both`, kbps: 3000, prefer: "obs_x264" });
     await client.call("startStream", { url: `ws://127.0.0.1:${vss.address().port}/ingest?t=smoke-v`, kbps: 3000, prefer: "obs_x264", canvas: "vertical" });
-    await new Promise((r) => setTimeout(r, 6000));
+    await new Promise((r) => setTimeout(r, LONG_S * 1000));
     await client.call("stopStream", { canvas: "vertical" });
-    for (let i = 0; i < 50 && !events.some((e) => e.event === "closed" && e.data?.canvas === "vertical"); i++) await new Promise((r) => setTimeout(r, 100));
+    await client.call("stopStream");
+    const closedBoth = () => ["main", "vertical"].every((c) => events.slice(longFrom).some((e) => e.event === "closed" && (e.data?.canvas ?? "main") === c));
+    for (let i = 0; i < 80 && !closedBoth(); i++) await new Promise((r) => setTimeout(r, 100));
     if (!vgot.ended || vgot.bytes < 200_000) return fail(`vertical: relay got ${vgot.bytes} bytes, ended ${vgot.ended}`);
+    if (!got.ended || got.bytes < 500_000) return fail(`main next to vertical: relay got ${got.bytes} bytes, ended ${got.ended}`);
+    const longErr = engineErrors.slice(longErrs).filter((x) => /^(output|encoder|relay|source|audio):/.test(x));
+    if (longErr.length) return fail(`both pictures live: ${longErr.join(" | ")}`);
     const vfile = path.join(app.getPath("temp"), "whoslive-smoke-vertical.mkv");
     writeFileSync(vfile, Buffer.concat(vgot.chunks));
-    const vprobe = JSON.parse(execFileSync(path.join(engineDir(), "ffprobe.exe"), ["-v", "error", "-show_streams", "-of", "json", vfile]).toString());
+    const mfile = path.join(app.getPath("temp"), "whoslive-smoke-both.mkv");
+    writeFileSync(mfile, Buffer.concat(got.chunks));
+    const ffprobe = (args) => execFileSync(path.join(engineDir(), "ffprobe.exe"), ["-v", "error", ...args]).toString();
+    const vprobe = JSON.parse(ffprobe(["-show_streams", "-of", "json", vfile]));
     const vv = vprobe.streams.find((s) => s.codec_type === "video");
-    step(`vertical probe: video ${vv?.codec_name} ${vv?.width}x${vv?.height}`);
+    const va = vprobe.streams.find((s) => s.codec_type === "audio");
+    step(`vertical probe: video ${vv?.codec_name} ${vv?.width}x${vv?.height}, audio ${va?.codec_name} ${va?.sample_rate} Hz`);
     if (vv?.codec_name !== "h264" || vv.width !== 1080 || vv.height !== 1920) return fail("vertical video isn't 1080x1920 H.264");
-    const vpx = execFileSync(path.join(engineDir(), "ffmpeg.exe"), ["-v", "error", "-sseof", "-1.5", "-i", vfile, "-frames:v", "1", "-vf", "scale=108:192", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
-    const vat = (x, y) => [...vpx.subarray((y * 108 + x) * 3, (y * 108 + x) * 3 + 3)];
-    // In the box (y 656..1264): the overlay's magenta top-left quarter, the scene's teal top-right.
-    step(`vertical pixels: box top-left ${vat(20, 70)}, box right ${vat(90, 70)}, backdrop ${vat(54, 20)}`);
-    if (!near(vat(20, 70), [255, 0, 255])) return fail("the vertical picture doesn't show the main picture's overlay");
-    if (!near(vat(90, 70), [0x18, 0xc2, 0xb4])) return fail("the vertical picture doesn't show the main picture");
-    const bg = vat(54, 20);
-    if (bg[0] + bg[1] + bg[2] < 60) return fail("the vertical picture's backdrop is empty");
+    if (va?.codec_name !== "aac") return fail("the vertical stream has no sound");
+    /** One stream's packet times in a file: how long it ran, its frame count and its longest gap (seconds). */
+    const span = (f, sel) => {
+      const t = ffprobe(["-select_streams", sel, "-show_entries", "packet=pts_time", "-of", "csv=p=0", f])
+        .split(/\r?\n/)
+        .map((s) => parseFloat(s))
+        .filter(Number.isFinite)
+        .sort((x, y) => x - y);
+      let gap = 0;
+      for (let i = 1; i < t.length; i++) gap = Math.max(gap, t[i] - t[i - 1]);
+      return { secs: t.length ? t[t.length - 1] - t[0] : 0, n: t.length, gap };
+    };
+    for (const [what, f] of [["vertical", vfile], ["main next to vertical", mfile]]) {
+      const pv = span(f, "v:0");
+      const pa = span(f, "a:0");
+      step(`${what}: picture ${pv.secs.toFixed(1)} s (${pv.n} frames, longest gap ${pv.gap.toFixed(2)} s), sound ${pa.secs.toFixed(1)} s (longest gap ${pa.gap.toFixed(2)} s)`);
+      if (pv.secs < LONG_S - 10 || pv.gap > 1) return fail(`${what}: the picture stopped or skipped (${pv.secs.toFixed(1)} s, longest gap ${pv.gap.toFixed(2)} s)`);
+      if (pa.secs < LONG_S - 10 || pa.gap > 1) return fail(`${what}: the sound stopped or skipped (${pa.secs.toFixed(1)} s, longest gap ${pa.gap.toFixed(2)} s)`);
+    }
+    // In the box (y 656..1264): the overlay's magenta top-left quarter, the scene's teal top-right. Early, halfway and
+    // at the end, so a picture that goes black partway fails.
+    for (const t of [10, LONG_S / 2, LONG_S - 3]) {
+      const vpx = execFileSync(path.join(engineDir(), "ffmpeg.exe"), ["-v", "error", "-ss", String(t), "-i", vfile, "-frames:v", "1", "-vf", "scale=108:192", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+      const vat = (x, y) => [...vpx.subarray((y * 108 + x) * 3, (y * 108 + x) * 3 + 3)];
+      step(`vertical pixels at ${t} s: box top-left ${vat(20, 70)}, box right ${vat(90, 70)}, backdrop ${vat(54, 20)}`);
+      if (!near(vat(20, 70), [255, 0, 255])) return fail(`at ${t} s the vertical picture doesn't show the main picture's overlay`);
+      if (!near(vat(90, 70), [0x18, 0xc2, 0xb4])) return fail(`at ${t} s the vertical picture doesn't show the main picture`);
+      const bg = vat(54, 20);
+      if (bg[0] + bg[1] + bg[2] < 60) return fail(`at ${t} s the vertical picture's backdrop is empty`);
+    }
+    rmSync(vfile, { force: true });
+    rmSync(mfile, { force: true });
+    step(`both pictures live for ${LONG_S} s: picture and sound the whole way on each, no gap, no black`);
+    // The output window for TikTok LIVE Studio's Window capture: OBS draws the vertical picture into a window of its
+    // own, listed by its title; Studio taking the vertical picture away doesn't blank it while it's open.
+    {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const outWin = new OutputWindow({ engine: () => client, notify: () => undefined });
+      outWin.open(win.webContents);
+      for (let i = 0; i < 50 && !outWin.win?.isVisible(); i++) await sleep(100);
+      await sleep(2000);
+      const shown = await client.post("describe", {});
+      step(`output window displays: ${JSON.stringify(shown.displays)}`);
+      if (!shown.displays?.output) return fail("the output window has no picture from OBS");
+      const listed = await desktopCapturer.getSources({ types: ["window"], thumbnailSize: { width: 216, height: 384 } });
+      const src = listed.find((s) => s.name === OUTPUT_TITLE);
+      if (!src) return fail(`"${OUTPUT_TITLE}" isn't listed for window capture (${listed.map((s) => s.name).join(" | ")})`);
+      // What a window capture of it sees (informational: a CI machine's capture can differ from a streamer's PC).
+      const { width: tw, height: th } = src.thumbnail.getSize();
+      const bgra = src.thumbnail.toBitmap();
+      const tpx = (fx, fy) => {
+        const i = (Math.min(th - 1, Math.floor(fy * th)) * tw + Math.min(tw - 1, Math.floor(fx * tw))) * 4;
+        return [bgra[i + 2], bgra[i + 1], bgra[i]];
+      };
+      step(`output window capture ${tw}x${th}: box top-left ${tpx(0.2, 0.37)}, box right ${tpx(0.85, 0.37)}, backdrop ${tpx(0.5, 0.1)}`);
+      const kept = await client.call("setVerticalScene", { off: true });
+      if (kept?.kept !== "output") return fail(`the vertical picture wasn't kept for the output window (${JSON.stringify(kept)})`);
+      outWin.close();
+      for (let i = 0; i < 30 && (await client.post("describe", {})).displays?.output; i++) await sleep(100);
+      const after = await client.post("describe", {});
+      if (after.displays?.output || after.canvases?.[1]) return fail(`after the output window closed: displays ${JSON.stringify(after.displays)}, vertical canvas ${after.canvases?.[1]}`);
+      step("output window: OBS's vertical picture in its own window, listed for window capture, kept while open, gone after it closed");
+    }
     await client.call("setVerticalScene", { off: true });
+
+    // Record and Clip on the real OBS: a recording on its own encoder from before a stream to after it, and a clip of
+    // the stream's last seconds (OBS's replay buffer on the stream's own encoder), both MP4s in the recordings folder.
+    {
+      const before = engineErrors.length;
+      // Only this block's own events count (the streams above had Clip too).
+      const recFrom = events.length;
+      const clipsSaid = (ready) => events.slice(recFrom).some((e) => e.event === "clips" && e.data?.ready === ready);
+      const rec = await client.call("startRecording");
+      step(`recording with ${rec.encoder?.label}`);
+      const rss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+      await new Promise((r) => rss.on("listening", r));
+      rss.on("connection", (ws) => ws.send(JSON.stringify({ type: "ready", sid: "smoke-r", dests: ["Local"], dry: false })));
+      const closedBefore = events.filter((e) => e.event === "closed").length;
+      await client.call("startStream", { url: `ws://127.0.0.1:${rss.address().port}/ingest?t=smoke-r`, kbps: 3000, prefer: "obs_x264" });
+      for (let i = 0; i < 100 && !clipsSaid(true); i++) await new Promise((r) => setTimeout(r, 100));
+      if (!clipsSaid(true)) return fail("Clip never got ready while live");
+      await new Promise((r) => setTimeout(r, 6000));
+      const clip = await client.call("saveClip");
+      step(`clip: ${JSON.stringify(clip)}`);
+      await client.call("stopStream");
+      for (let i = 0; i < 50 && events.filter((e) => e.event === "closed").length === closedBefore; i++) await new Promise((r) => setTimeout(r, 100));
+      if (!clipsSaid(false)) return fail("Clip didn't stop with the stream");
+      await new Promise((r) => setTimeout(r, 2000)); // the recording outlives the stream
+      const done = await client.call("stopRecording");
+      step(`recording: ${JSON.stringify(done)}`);
+      rss.close();
+      const folder = recordingsDir();
+      for (const [what, f, min] of [["clip", clip.file, 3], ["recording", done.file, 8]]) {
+        if (!f || path.dirname(f) !== folder || !existsSync(f)) return fail(`${what} file ${f} isn't in ${folder}`);
+        const p = JSON.parse(execFileSync(path.join(engineDir(), "ffprobe.exe"), ["-v", "error", "-show_streams", "-show_format", "-of", "json", f]).toString());
+        const pv = p.streams.find((s) => s.codec_type === "video");
+        const pa = p.streams.find((s) => s.codec_type === "audio");
+        const secs = Number(p.format?.duration || pv?.duration || 0);
+        step(`${what} probe: ${p.format?.format_name}, video ${pv?.codec_name} ${pv?.width}x${pv?.height}, audio ${pa?.codec_name}, ${secs.toFixed(1)} s`);
+        if (pv?.codec_name !== "h264" || pv.width !== 1920 || pv.height !== 1080) return fail(`${what} video isn't 1080p H.264`);
+        if (pa?.codec_name !== "aac") return fail(`${what} audio isn't AAC`);
+        if (!(secs >= min)) return fail(`${what} is only ${secs} s`);
+        // The picture is the scene: its teal top-right.
+        const fpx = execFileSync(path.join(engineDir(), "ffmpeg.exe"), ["-v", "error", "-sseof", "-1", "-i", f, "-frames:v", "1", "-vf", "scale=192:108", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+        const fat = [...fpx.subarray((27 * 192 + 144) * 3, (27 * 192 + 144) * 3 + 3)];
+        if (!near(fat, [0x18, 0xc2, 0xb4])) return fail(`${what} doesn't show the scene (${fat})`);
+        rmSync(f, { force: true });
+      }
+      const errs = engineErrors.slice(before).filter((x) => /^(recording|clips):/.test(x));
+      if (errs.length) return fail(`Record and Clip: ${errs.join(" | ")}`);
+      step("Record and Clip on the real engine: an MP4 recording and an MP4 clip, both H.264 + AAC");
+    }
+
     vss.close();
     feed.stop();
     site.close();
