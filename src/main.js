@@ -1,15 +1,17 @@
 import { app, BrowserWindow, desktopCapturer, dialog, globalShortcut, ipcMain, Menu, net, session, shell, webContents } from "electron";
 import { autoUpdater } from "electron-updater";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { BrowserSources } from "./browserSources.js";
 import { captureKeyOk, findAgain, rememberPick } from "./captureMemory.js";
 import { CHANNEL, OFFICIAL } from "./channel.js";
 import { closeConfirmed, closeDecision, LIVE_CLOSE_DIALOG } from "./closeGuard.js";
-import { EngineClient, engineAvailable } from "./engine/client.js";
+import { EngineClient, engineAvailable, recordingsDir } from "./engine/client.js";
 import { EARLY_IDLE_MS, idleEarly } from "./engine/early.js";
 import { OverlayFeed } from "./engine/overlayFeed.js";
 import { OutputWindow } from "./outputWindow.js";
+import { insideFolder } from "./engine/recording.js";
 import { memoryReportOf, parseObsProcessCsv, scopedObsMemory } from "./obsMemory.js";
 import { studioFrameRate } from "./studioPace.js";
 import { problemQuery, retryDelay, studioAnswered } from "./studioRetry.js";
@@ -289,6 +291,14 @@ function setUpBridge() {
   ipcMain.on("engine:overlay", (e, msg) => {
     if (!overlayFeed || !isTrusted(e.senderFrame?.url)) return;
     overlayFeed.post(msg);
+  });
+  // "Show in folder" for a recording or clip Record/Clip just saved: only a file in the recordings folder, never
+  // anywhere else the page names.
+  ipcMain.handle("engine:showFile", (e, file) => {
+    sender(e);
+    if (!insideFolder(file, recordingsDir()) || !existsSync(file)) return false;
+    shell.showItemInFolder(path.resolve(file));
+    return true;
   });
   ipcMain.handle("bs:update", (e, id, o) => {
     const owner = sender(e);

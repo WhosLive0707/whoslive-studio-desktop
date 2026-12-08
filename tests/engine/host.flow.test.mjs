@@ -594,6 +594,190 @@ test("an overlay is not sampled faster than the stream, and an idle page still d
   assert.equal(h.osnLog().filter((e) => e[0] === "update" && e[1] === "wl-ov").at(-1)[2].fps, 30);
 });
 
+/* ---------------- Record and Clip ---------------- */
+
+const recFolder = () => path.join(mkdtempSync(path.join(tmpdir(), "wl-rec-")), "WhosLive Studio");
+const inFolder = (file, dir) => typeof file === "string" && path.dirname(file) === dir && file.endsWith(".mp4") && existsSync(file);
+
+test("Record: the main picture to an MP4 on its own encoder, live or not; Clip saves the stream's last 30 seconds", { skip }, async (t) => {
+  const h = startHost();
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  const dir = recFolder(); // not there yet: the engine makes it
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test", recordings: dir });
+  // Nothing to stop and nothing to clip yet; no recording before there's a picture.
+  assert.deepEqual(await h.call("stopRecording", {}), { state: "stopped", file: "", seconds: 0 });
+  await assert.rejects(h.call("saveClip", {}), /while you're live/);
+  await assert.rejects(h.call("startRecording", {}), /nothing to record/);
+  await h.call("setScene", scene());
+
+  const started = await h.call("startRecording", {});
+  assert.equal(started.ok, true);
+  assert.equal(started.encoder.id, "obs_nvenc_h264_tex");
+  assert.ok(existsSync(dir));
+  let log = h.osnLog();
+  const rec = log.find((e) => e[0] === "rec-start")[1];
+  assert.equal(rec.path, dir);
+  assert.equal(rec.format, "mp4");
+  assert.match(rec.fileFormat, /^WhosLive %CCYY-%MM-%DD %hh-%mm-%ss$/);
+  assert.match(rec.muxerSettings, /movflags=frag_keyframe\+empty_moov/); // a crash still leaves a playable file
+  assert.equal(rec.mixer, 1); // track 1: the stream's sound
+  assert.equal(rec.useStreamEncoders, false);
+  assert.equal(rec.encoder, "wl-record-video");
+  assert.equal(rec.settings.bitrate, 15_000); // 1080p60
+  assert.equal(rec.video, 1); // the main picture
+  assert.deepEqual(log.filter((e) => e[0] === "audio-track-at"), [["audio-track-at", "wl-stream", 1]]);
+  await h.until(() => h.events.find((e) => e.event === "recording" && e.data.state === "started"));
+  assert.ok(Math.abs(started.startedAt - Date.now()) < 5000);
+  // Studio reloaded mid-recording and presses Rec: it gets the running recording back, not a second one.
+  const again = await h.call("startRecording", {});
+  assert.deepEqual([again.ok, again.already, again.startedAt], [true, true, started.startedAt]);
+  assert.equal(h.osnLog().filter((e) => e[0] === "rec-start").length, 1);
+
+  // A stream while recording: it shares track 1, doesn't rescale the recorded picture, and turns Clip on.
+  const relay = await startRelay();
+  t.after(() => relay.wss.close());
+  await h.call("startStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=rec`, kbps: 6000, width: 1280, height: 720 });
+  const format = await h.until(() => h.events.find((e) => e.event === "format"));
+  assert.deepEqual([format.data.width, format.data.height], [1920, 1080]);
+  assert.ok(!h.osnLog().some((e) => e[0] === "video-set" && e[1] === 1 && e[4] === 1280), "the recorded picture keeps its size");
+  const ready = await h.until(() => h.events.find((e) => e.event === "clips" && e.data.ready));
+  assert.equal(ready.data.seconds, 30);
+  log = h.osnLog();
+  assert.equal(log.filter((e) => e[0] === "audio-track").length, 1);
+  const rb = log.find((e) => e[0] === "rb-start")[1];
+  assert.equal(rb.sharesStream, true); // the stream's encoder: no second encode
+  assert.equal(rb.usesStream, true);
+  assert.equal(rb.duration, 30);
+  assert.equal(rb.mixer, 1);
+  assert.equal(rb.path, dir);
+  assert.equal(rb.prefix, "");
+  assert.match(rb.fileFormat, /^WhosLive Clip /);
+  // Only the stream's own encoder and the recording's: Clip made none.
+  assert.deepEqual(log.filter((e) => e[0] === "encoder").map((e) => e[2]), ["wl-record-video", "wl-video"]);
+
+  const clip = await h.call("saveClip", {});
+  assert.equal(clip.ok, true);
+  assert.equal(clip.seconds, 30);
+  assert.ok(inFolder(clip.file, dir), clip.file);
+  // Pressed twice before it's written: one clip.
+  const saves = h.osnLog().filter((e) => e[0] === "rb-save").length;
+  const [a, b] = await Promise.all([h.call("saveClip", {}), h.call("saveClip", {})]);
+  assert.equal(a.file, b.file);
+  assert.notEqual(a.file, clip.file);
+  assert.equal(h.osnLog().filter((e) => e[0] === "rb-save").length, saves + 1);
+
+  // The stream ends: Clip goes (before the stream's encoder is released), the recording keeps going.
+  await h.call("stopStream", {});
+  await h.until(() => h.events.find((e) => e.event === "closed"), 6000);
+  await h.until(() => h.events.find((e) => e.event === "clips" && e.data.ready === false));
+  log = h.osnLog();
+  assert.ok(log.findIndex((e) => e[0] === "rb-destroy") < log.findIndex((e) => e[0] === "encoder-release" && e[1] === "wl-video"));
+  assert.ok(!log.some((e) => e[0] === "rec-stop"));
+  assert.ok(!log.some((e) => e[0] === "encoder-release" && e[1] === "wl-record-video"));
+  await assert.rejects(h.call("saveClip", {}), /while you're live/);
+
+  const stopped = await h.call("stopRecording", {});
+  assert.equal(stopped.state, "stopped");
+  assert.ok(inFolder(stopped.file, dir), stopped.file);
+  assert.ok(stopped.seconds >= 0);
+  assert.equal(stopped.error, undefined);
+  log = h.osnLog();
+  assert.ok(log.some((e) => e[0] === "rec-destroy"));
+  assert.ok(log.some((e) => e[0] === "encoder-release" && e[1] === "wl-record-video"));
+  // Studio hears it too, once.
+  const ends = h.events.filter((e) => e.event === "recording" && e.data.state === "stopped" && e.data.file);
+  assert.equal(ends.length, 1);
+  assert.equal(ends[0].data.file, stopped.file);
+  // Stopping with nothing recording (as at the start, or Studio out of step after an engine restart) still says it
+  // stopped, with no file, so Studio never waits on a stop.
+  assert.deepEqual(await h.call("stopRecording", {}), { state: "stopped", file: "", seconds: 0 });
+  await h.until(() => h.events.filter((e) => e.event === "recording" && e.data.state === "stopped" && e.data.file === "").length === 2);
+});
+
+test("Record while a stream is scaled down: the recording keeps the stream's size; the canvas goes back after both end", { skip }, async (t) => {
+  const h = startHost();
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test", recordings: recFolder() });
+  await h.call("setScene", scene());
+  const relay = await startRelay();
+  t.after(() => relay.wss.close());
+  await h.call("startStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=s`, kbps: 4000, width: 1280, height: 720 });
+  assert.deepEqual(h.osnLog().filter((e) => e[0] === "video-set" && e[1] === 1).at(-1), ["video-set", 1, 1920, 1080, 1280, 720]);
+  await h.call("startRecording", {});
+  assert.equal(h.osnLog().find((e) => e[0] === "rec-start")[1].settings.bitrate, 6500); // 720p60
+  // A bigger canvas from Studio waits: one size per file.
+  await h.call("setScene", { ...scene(), canvas: { width: 2560, height: 1440, fps: 60 } });
+  await h.call("stopStream", {});
+  await h.until(() => h.events.find((e) => e.event === "closed"), 6000);
+  assert.deepEqual(h.osnLog().filter((e) => e[0] === "video-set" && e[1] === 1).at(-1), ["video-set", 1, 1920, 1080, 1280, 720]);
+  await h.call("stopRecording", {});
+  // Now the canvas is back to its own size, and the next scene's bigger canvas applies.
+  assert.deepEqual(h.osnLog().filter((e) => e[0] === "video-set" && e[1] === 1).at(-1), ["video-set", 1, 1920, 1080, 1920, 1080]);
+  await h.call("setScene", { ...scene(), canvas: { width: 2560, height: 1440, fps: 60 } });
+  assert.deepEqual(h.osnLog().filter((e) => e[0] === "video-set" && e[1] === 1).at(-1), ["video-set", 1, 2560, 1440, 2560, 1440]);
+});
+
+test("a recording OBS stops on its own says why and keeps its file; a failed encoder moves the next recording on, not the stream", { skip }, async (t) => {
+  const h = startHost({ MOCK_REC_FAIL: "-8" });
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  const dir = recFolder();
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test", recordings: dir });
+  await h.call("setScene", scene());
+  const first = await h.call("startRecording", {});
+  assert.equal(first.encoder.id, "obs_nvenc_h264_tex");
+  const ended = await h.until(() => h.events.find((e) => e.event === "recording" && e.data.state === "stopped"));
+  assert.match(ended.data.error, /encoder failed/);
+  assert.ok(inFolder(ended.data.file, dir));
+  const next = await h.call("startRecording", {});
+  assert.equal(next.encoder.id, "obs_x264");
+  await h.until(() => h.events.filter((e) => e.event === "recording" && e.data.state === "stopped").length === 2);
+  // The stream still gets the GPU encoder.
+  const relay = await startRelay();
+  t.after(() => relay.wss.close());
+  const live = await h.call("startStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=x`, kbps: 6000 });
+  assert.equal(live.encoder.id, "obs_nvenc_h264_tex");
+  await h.call("stopStream", {});
+  await h.until(() => h.events.find((e) => e.event === "closed"), 6000);
+});
+
+test("Clip still finishes when OBS doesn't say it wrote the file: the new file on disk says so", { skip }, async (t) => {
+  const h = startHost({ MOCK_RB_NO_WROTE: "1" });
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  const dir = recFolder();
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test", recordings: dir });
+  await h.call("setScene", scene());
+  const relay = await startRelay();
+  t.after(() => relay.wss.close());
+  await h.call("startStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=c`, kbps: 6000 });
+  await h.until(() => h.events.find((e) => e.event === "clips" && e.data.ready));
+  const t0 = Date.now();
+  const clip = await h.call("saveClip", {});
+  assert.ok(inFolder(clip.file, dir), clip.file);
+  assert.ok(Date.now() - t0 < 5000);
+  await h.call("stopStream", {});
+  await h.until(() => h.events.find((e) => e.event === "closed"), 6000);
+});
+
+test("shutting the engine down finishes a recording's file first", { skip }, async (t) => {
+  const h = startHost();
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  const dir = recFolder();
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test", recordings: dir });
+  await h.call("setScene", scene());
+  await h.call("startRecording", {});
+  await h.call("shutdown", {});
+  const log = h.osnLog();
+  assert.ok(log.some((e) => e[0] === "rec-stop"));
+  assert.ok(log.some((e) => e[0] === "rec-destroy"));
+  const end = h.events.find((e) => e.event === "recording" && e.data.state === "stopped");
+  assert.ok(inFolder(end?.data.file, dir));
+});
+
 /** An engine folder as the app ships it: OBS (the stand-in) with obs-browser and CEF's files in OBS's plugin folder. */
 function laterEngine({ parkedOnly = false } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "wl-osn-"));

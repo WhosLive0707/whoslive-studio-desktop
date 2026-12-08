@@ -10,6 +10,7 @@ import { CallWaits } from "./callWaits.js";
 import { earlyDevices } from "./early.js";
 import { noteStream } from "./live.js";
 import { reportPriority } from "./priority.js";
+import { RECORDINGS_FOLDER } from "./recording.js";
 
 const DIST = __dirname;
 
@@ -27,8 +28,14 @@ export function engineAvailable() {
   return fs.existsSync(path.join(dir, "obs64.exe")) && fs.existsSync(path.join(dir, "index.js"));
 }
 
-/** Calls Studio may make, and how long each may take (a stream start waits for the relay). */
-const CALLS = { init: 60_000, devices: 20_000, setScene: 10_000, setVerticalScene: 10_000, setAudio: 5_000, preview: 5_000, outputWindow: 5_000, startStream: 60_000, stopStream: 10_000, reconnectStream: 60_000, setOverlayPace: 5_000 };
+/** Where Record and Clip save: Videos\WhosLive Studio (recording.js). The app decides it, never the page. */
+export function recordingsDir() {
+  return path.join(app.getPath("videos"), RECORDINGS_FOLDER);
+}
+
+/** Calls Studio may make, and how long each may take (a stream start waits for the relay; a recording's stop waits for
+ *  OBS to finish the file). */
+const CALLS = { init: 60_000, devices: 20_000, setScene: 10_000, setVerticalScene: 10_000, setAudio: 5_000, preview: 5_000, outputWindow: 5_000, startStream: 60_000, stopStream: 10_000, reconnectStream: 60_000, startRecording: 15_000, stopRecording: 30_000, saveClip: 20_000, setOverlayPace: 5_000 };
 
 export class EngineClient {
   constructor({ version, log = () => void 0, onLive = () => void 0, onPreview = () => void 0, onStartup = () => void 0 }) {
@@ -61,8 +68,12 @@ export class EngineClient {
     wc.once("destroyed", () => {
       if (this.owner !== wc) return;
       this.owner = null;
-      // Nobody is looking at Studio any more: end any stream cleanly and let OBS go.
-      void this.call("stopStream").catch(() => undefined).finally(() => this.stop());
+      // Nobody is looking at Studio any more: finish any recording's file, end any stream cleanly and let OBS go.
+      void this.call("stopRecording")
+        .catch(() => undefined)
+        .then(() => this.call("stopStream"))
+        .catch(() => undefined)
+        .finally(() => this.stop());
     });
   }
 
@@ -122,7 +133,10 @@ export class EngineClient {
     // Where OBS is and its data folder come from the app, never from the page: Studio's init carries no settings.
     if (type === "init") return this.init();
     if (!this.proc) {
+      // Nothing is running: nothing to stop, and nothing to clip (never start OBS for these).
       if (type === "stopStream") return { ok: true };
+      if (type === "stopRecording") return { state: "stopped", file: "", seconds: 0 };
+      if (type === "saveClip") throw new Error("Clips work while you're live.");
       // The output window only shows the picture OBS already makes: never start OBS for it.
       if (type === "outputWindow") return { shown: false };
       await this.init();
@@ -170,7 +184,7 @@ export class EngineClient {
 
   init() {
     if (!this.initDone) {
-      this.initDone = this.post("init", { dir: engineDir(), appData: path.join(app.getPath("userData"), "engine"), version: this.version }).then((r) => {
+      this.initDone = this.post("init", { dir: engineDir(), appData: path.join(app.getPath("userData"), "engine"), version: this.version, recordings: recordingsDir() }).then((r) => {
         if (r?.priority) this.priority = reportPriority(r.priority);
         return r;
       }).catch((e) => {
