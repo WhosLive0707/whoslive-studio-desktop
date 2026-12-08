@@ -27,6 +27,21 @@ Studio (web page in the app)  --whosliveDesktop.engine-->  app main process (src
   encoder uses. Platform keys never reach this PC, and billing, hold/resume and limits work as they do today.
 - **Congestion is handled the way OBS handles it.** If the upload falls behind, reading from ffmpeg pauses. OBS then
   sees a congested connection and uses its dynamic bitrate, then drops frames properly.
+- **OBS starts with the app** (`startEngineEarly` in main.js, `warm()` in client.js), so Studio's page loads while
+  OBS starts, and the device list is fetched right after for Studio's first `devices` (src/engine/early.js). No Studio
+  page using it within 3 minutes (signed out, say): it stops, and starts again when Studio asks. How long OBS took
+  goes to app-events.log (`engine-ready`).
+- **OBS starts without its browser source.** Loading obs-browser loads libcef.dll (250 MB), which Windows' antivirus
+  checks again after every update and now and then after a restart. Its files stay where they ship: OBS's own Chromium
+  helper processes (obs64.exe started with `--type=...`) load `obs-plugins/64bit/obs-browser.dll` by that exact path,
+  and moving it broke every overlay page (Chromium then relaunched its GPU process nonstop, and Windows showed the busy
+  cursor). The engine parks obs-browser.dll as `obs-browser.dll.wait` only while OBS starts, so OBS's plugin scan
+  passes over it, and puts it straight back (a start cut short in between is put right at the next one); if it can't
+  be parked, OBS loads it as before. Meanwhile CEF's files are opened once in the background so the antivirus looks at
+  them then. obs-browser loads (osn's `ModuleFactory`) once Studio's scene wants an overlay or a browser page and its
+  calls have had a quiet moment (src/engine/browserEngine.js): the rest of the setup is up first, overlays join it.
+  OBS answers nothing while it loads: the engine sends `busy` and `idle` around it, and the app holds its calls' time
+  limits meanwhile (src/engine/callWaits.js). app-events.log gets `engine-startup` (`overlay-files`, `overlay-engine`).
 
 ## Studio's side (`window.whosliveDesktop.engine`, null when absent)
 
@@ -56,7 +71,7 @@ Studio (web page in the app)  --whosliveDesktop.engine-->  app main process (src
     | { id, kind: "mic", device }                  // mics and line-ins (a console's audio), raw like OBS
     | { id, kind: "speakers", device? }            // desktop audio
     | { id, kind: "app-audio", window }            // one app's sound (OBS's Application Audio Capture)
-    | { id, kind: "image" | "media", file, loop? } // files on this PC
+    | { id, kind: "image" | "media", file, loop?, chroma?, mask? } // files on this PC; bytes instead of file when capabilities say so
     | { id, kind: "browser", url, width, height, css?, fps? }
     | { id, kind: "overlay", url }                 // a transparent full-canvas page with Studio's own layers
     | { id, kind: "color", color }
@@ -163,3 +178,76 @@ there's always a top plane.
   connects late gets the picture as it is first (scene, theme, pictures, chat), then every change.
 
 Studio: `whosliveDesktop.engine.overlay.endpoint()` gives `{ port, key }`; `post(msg)` passes a compositor message on.
+
+An overlay page decodes only the pictures its own plane draws (a background GIF is not decoded again on the chat plane). Stickers go to the top plane only. When a plane has nothing moving (no video track, GIF, 3D, stickers, themed frame, sound-scaled layer, or a chat line or alert that just arrived), the page drops its compositor to 1 fps and asks the engine to sample that browser source at 2 fps. The messages still arrive, so the picture stays as it is. A plane is never sampled faster than the stream. The next chat line, alert, or animation puts it back. Hardware acceleration for every OBS browser source is turned on when the engine starts (`SetBrowserAcceleration`).
+
+While the engine is live, Studio's own window compositor drops to 10 fps (1 fps while that window is minimized or hidden) so it isn't painting at 60 on top of the game. The page's timers keep running, so overlay messages still reach the engine when a game covers the window. Stopping the stream restores 60.
+
+On Windows the engine process (obs64) is raised to Above Normal, which needs no administrator, and the GPU scheduling class OBS asks for is requested (Realtime, or High when hardware-accelerated GPU scheduling is on, then the next class down if Windows refuses it). What landed is on the memory report and on each stats event as `priority: { process, gpu }`. A missing API or a refused class leaves that part unset.
+
+Game capture and browser sources are not kept warm across a scene change: they are released immediately. Other sources (a camera, a window, a display) stay ready for 60 seconds, two at a time. A color is dropped before a camera when a third one would be kept.
+
+## Engine capabilities
+
+`whosliveDesktop.engine.version` stays **3**. The web already treats `version >= 4` together with `pictures: true` as per-platform renditions, which this build does not advertise. Gate the behaviour below on `engine.capabilities`. When a flag is missing, keep sending scenes exactly as today: images and GIFs inside overlay planes, videos and phone cameras as overlay WebRTC tracks, cameras with effects on the overlay path. This build still accepts those scenes.
+
+```js
+engine.capabilities = {
+  nativeImages: true,    // static images and GIFs as OBS image sources
+  nativeMedia: true,     // video files as OBS media sources (hardware decode)
+  chromaKey: true,       // OBS chroma key on a camera, image or video
+  circleMask: true,      // OBS alpha mask, circle or a mask file
+  maxOverlayPlanes: 2,   // please send at most two overlay browser sources per canvas
+  overlayIdleFps: true,  // the app already slows idle overlay pages; nothing to send
+  outputWindow: true,    // the vertical picture in its own window, for TikTok LIVE Studio (see below)
+}
+```
+
+### `nativeImages`
+
+For each image or GIF, send a scene source and a normal layer. Do not also `overlay.post` an `image` message for that id, and do not put the layer in an overlay plane.
+
+```js
+{ id, kind: "image", file: "C:\\path\\logo.png" }
+// or, when the page has bytes and no path (32 MB max):
+{ id, kind: "image", mime: "image/png" | "image/jpeg" | "image/gif" | "image/webp", bytes: ArrayBuffer }
+```
+
+The app writes `bytes` under its own engine data folder and opens OBS's image source, which animates GIFs. The layer uses the normal box (`x`, `y`, `w`, `h`, `fit`, `crop`, `opacity`, `flipX`, `flipY`).
+
+### `nativeMedia`
+
+A video file on this PC is OBS's media source with hardware decode, not a 25 Mbps WebRTC track into an overlay page:
+
+```js
+{ id, kind: "media", file: "C:\\path\\clip.mp4", loop: true }
+// or bytes, 64 MB max: mime "video/mp4" | "video/webm" | "video/quicktime"
+```
+
+A larger file has to use `file`. Phone cameras and live effect cams have no file; keep them as overlay tracks. When `nativeMedia` is true, cap each of those remaining tracks near 8 Mbps (`maxBitrate`) instead of 25 Mbps. The app cannot change a track the page already encoded.
+
+### `chromaKey` and `circleMask`
+
+On a `camera`, `image` or `media` source. The filter applies to the whole source, so send it only when every visible layer of that source wants the same key or mask. Flip and scale-to-sound are already native layer fields; a camera that only flips or scales does not need an overlay plane.
+
+```js
+chroma: { color: "#00ff00", similarity?: 1-1000, smoothness?: 1-1000, spill?: 1-1000 } // defaults 400, 80, 100
+mask: "circle" | { file: "C:\\path\\mask.png" }
+```
+
+`chroma` is OBS's chroma key. `mask: "circle"` is OBS's alpha mask with a circle the app generates. A bad color is ignored and the source still loads.
+
+### `maxOverlayPlanes`
+
+Send at most two `kind: "overlay"` sources per canvas (the main picture and the vertical picture counted separately). Use one when every Studio-drawn layer can sit above the native sources. Use a second only for layers that must stay behind a native source, such as a background under the game. The app still creates every overlay an older Studio sends, so a page that has not opted in is unchanged.
+
+### `outputWindow`
+
+For TikTok LIVE Studio (and anything else that captures a window): `engine.outputWindow.open()` opens "WhosLive Output (TikTok)", a 9:16 window with nothing in it but the vertical picture, drawn by OBS straight from the vertical canvas. It is the same picture the engine streams, at the canvas's own size, so it never depends on Studio's page being visible.
+
+- Studio still owns the picture: it sends the vertical scene (`setVerticalScene`) as it does for the 9:16 tile. The window shows it as soon as there is one, and waits if there isn't one yet.
+- While the window is open, the vertical picture stays even if Studio takes it away (`setVerticalScene(null)`: the tile closes, going live, a stream ends), so TikTok's picture never goes black mid-stream. `setVerticalScene(null)` then answers `{ changed: false, kept: "output" }`, and the picture goes once the window closes. A new vertical scene in between cancels that.
+- `open()` again brings the window forward. `close()` closes it. `isOpen()` resolves `{ open }` (after a Studio reload, say). The `output-window` event `{ open }` says when it opens and closes, including when the streamer closes it. Closing Studio's window closes it too.
+- The page never gets the window's handle: the app tells the engine where to draw (`outputWindow` is refused from Studio's `engine:call`). After an engine crash, the open window gets its picture back once Studio starts the engine and sends the vertical scene again.
+- A minimized window keeps the picture but draws nothing until it's restored, so a capture of it is black meanwhile: the window can sit behind others, but shouldn't be minimized.
+

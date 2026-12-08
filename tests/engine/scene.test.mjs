@@ -74,6 +74,17 @@ test("removed sources and their layers go", () => {
   assert.deepEqual(d.removeLayers, ["L-cam"]);
 });
 
+test("adding a chroma key updates the camera instead of recreating it", () => {
+  const a = planScene(base());
+  const s = base();
+  s.sources[1] = { ...s.sources[1], chroma: { color: "#00ff00" } };
+  const d = diffScene(a, planScene(s));
+  assert.equal(d.recreateInputs.length, 0);
+  assert.equal(d.updateInputs.length, 1);
+  assert.equal(d.updateInputs[0].filters[0].obsId, "chroma_key_filter_v2");
+  assert.equal(emptyDiff(diffScene(planScene(s), planScene(s))), true);
+});
+
 test("unknown canvases fall back to 1080p60", () => {
   assert.deepEqual(planScene({ canvas: { width: 123, height: 45, fps: 7 } }).canvas, { width: 1920, height: 1080, fps: 60 });
   assert.deepEqual(planScene({ canvas: { width: 2560, height: 1440, fps: 30 } }).canvas, { width: 2560, height: 1440, fps: 30 });

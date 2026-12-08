@@ -6,6 +6,10 @@
 import { app, BrowserWindow, screen, utilityProcess } from "electron";
 import fs from "node:fs";
 import path from "node:path";
+import { CallWaits } from "./callWaits.js";
+import { earlyDevices } from "./early.js";
+import { noteStream } from "./live.js";
+import { reportPriority } from "./priority.js";
 
 const DIST = __dirname;
 
@@ -24,17 +28,30 @@ export function engineAvailable() {
 }
 
 /** Calls Studio may make, and how long each may take (a stream start waits for the relay). */
-const CALLS = { init: 60_000, devices: 20_000, setScene: 10_000, setVerticalScene: 10_000, setAudio: 5_000, preview: 5_000, startStream: 60_000, stopStream: 10_000, reconnectStream: 60_000 };
+const CALLS = { init: 60_000, devices: 20_000, setScene: 10_000, setVerticalScene: 10_000, setAudio: 5_000, preview: 5_000, outputWindow: 5_000, startStream: 60_000, stopStream: 10_000, reconnectStream: 60_000, setOverlayPace: 5_000 };
 
 export class EngineClient {
-  constructor({ version, log = () => void 0 }) {
+  constructor({ version, log = () => void 0, onLive = () => void 0, onPreview = () => void 0, onStartup = () => void 0 }) {
     this.version = version;
     this.log = log;
+    this.onLive = onLive;
+    this.onPreview = onPreview;
+    /** How long parts of the engine's start took ({ step, ms, ... }), for app-events.log. */
+    this.onStartup = onStartup;
     this.proc = null;
     this.ready = null;
     this.seq = 0;
-    this.waiting = new Map();
+    this.waits = new CallWaits({ limits: CALLS });
+    /** OBS started at the app's launch (warm): its device list, fetched right after, for Studio's first `devices`. */
+    this.early = null;
     this.owner = null;
+    /** "main" / "vertical" -> that picture is streaming. */
+    this.streams = new Map();
+    this.streaming = false;
+    /** Last process / GPU priority the engine reported, for the memory report. */
+    this.priority = { process: null, gpu: null };
+    /** Where each preview tile is, in DIP from the window's content origin, so the update notice can miss it. */
+    this.tiles = new Map();
   }
 
   /** The Studio window that gets the engine's events (the last one that called it). */
@@ -64,12 +81,7 @@ export class EngineClient {
       let hello = false;
       proc.on("message", (m) => {
         if (m && typeof m.id === "number") {
-          const w = this.waiting.get(m.id);
-          if (!w) return;
-          this.waiting.delete(m.id);
-          clearTimeout(w.timer);
-          if (m.ok) w.resolve(m.result);
-          else w.reject(new Error(m.error || "Engine error"));
+          this.waits.settle(m.id, !!m.ok, m.ok ? m.result : new Error(m.error || "Engine error"));
           return;
         }
         if (m?.event === "hello" && !hello) {
@@ -78,19 +90,25 @@ export class EngineClient {
           return;
         }
         if (m?.event === "log") this.log(m.data?.stage ?? "engine", m.data?.level ?? "info", m.data?.msg ?? "");
-        else if (m?.event) this.send(m.event, m.data);
+        // Loading OBS's browser source holds the engine for a moment: calls wait for it instead of failing.
+        else if (m?.event === "busy") this.waits.pause();
+        else if (m?.event === "idle") this.waits.resume();
+        else if (m?.event === "startup") this.onStartup(m.data ?? {});
+        else if (m?.event) {
+          this.watchLive(m.event, m.data);
+          this.send(m.event, m.data);
+        }
       });
       proc.on("exit", (code) => {
         const crashed = this.proc === proc && !this.stopping;
         this.proc = null;
         this.ready = null;
         this.initDone = null;
+        this.early = null;
         this.stopping = false;
-        for (const w of this.waiting.values()) {
-          clearTimeout(w.timer);
-          w.reject(new Error("The engine stopped"));
-        }
-        this.waiting.clear();
+        this.waits.failAll(new Error("The engine stopped"));
+        this.clearLive();
+        this.dropTiles();
         if (!hello) reject(new Error(`The engine couldn't start (exit ${code})`));
         // Studio shows it and falls back; the next call starts a fresh engine.
         if (crashed) this.send("crashed", { code });
@@ -105,7 +123,16 @@ export class EngineClient {
     if (type === "init") return this.init();
     if (!this.proc) {
       if (type === "stopStream") return { ok: true };
+      // The output window only shows the picture OBS already makes: never start OBS for it.
+      if (type === "outputWindow") return { shown: false };
       await this.init();
+    }
+    // Studio's first device list, when the app already asked for it at launch (warm) and it's still fresh. If that
+    // one failed, Studio's own call asks again.
+    if (type === "devices") {
+      const early = earlyDevices(this.early, Date.now());
+      this.early = null;
+      if (early) return early.catch(() => this.call("devices", args));
     }
     return this.post(type, args);
   }
@@ -113,19 +140,40 @@ export class EngineClient {
   async post(type, args) {
     const proc = await this.start();
     const id = ++this.seq;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.waiting.delete(id);
-        reject(new Error(`The engine didn't answer (${type})`));
-      }, CALLS[type] ?? 30_000);
-      this.waiting.set(id, { resolve, reject, timer });
-      proc.postMessage({ id, type, args });
-    });
+    const answer = this.waits.add(id, type);
+    proc.postMessage({ id, type, args });
+    return answer;
+  }
+
+  /**
+   * Starts OBS before Studio asks for it (at the app's launch, main.js): Studio's first page load and OBS's own start
+   * then happen at the same time, and its device list is fetched right after, ready for Studio's first `devices`.
+   * Resolves with how long OBS took to start ({ ms }, or { error }); never rejects.
+   */
+  warm() {
+    const t0 = Date.now();
+    if (this.initDone) return this.initDone.then(() => ({ ms: 0, already: true }), (e) => ({ error: String(e?.message ?? e) }));
+    return this.init().then(
+      () => {
+        const ms = Date.now() - t0;
+        // Only when nobody asked for a list meanwhile; a failed one is fetched again when Studio asks.
+        if (this.proc && !this.early) {
+          const devices = this.post("devices", {});
+          devices.catch(() => undefined);
+          this.early = { at: Date.now(), devices };
+        }
+        return { ms };
+      },
+      (e) => ({ error: String(e?.message ?? e) }),
+    );
   }
 
   init() {
     if (!this.initDone) {
-      this.initDone = this.post("init", { dir: engineDir(), appData: path.join(app.getPath("userData"), "engine"), version: this.version }).catch((e) => {
+      this.initDone = this.post("init", { dir: engineDir(), appData: path.join(app.getPath("userData"), "engine"), version: this.version }).then((r) => {
+        if (r?.priority) this.priority = reportPriority(r.priority);
+        return r;
+      }).catch((e) => {
         this.initDone = null;
         throw e;
       });
@@ -138,15 +186,70 @@ export class EngineClient {
   previewArgs(wc, { rect, show, canvas }) {
     const which = canvas === "vertical" ? "vertical" : "main";
     const bw = BrowserWindow.fromWebContents(wc);
-    if (!bw || !show || !rect) return { show: false, canvas: which };
-    const scale = screen.getDisplayMatching(bw.getBounds()).scaleFactor * wc.getZoomFactor();
+    if (!bw || !show || !rect) {
+      this.rememberTile(which, null);
+      return { show: false, canvas: which };
+    }
+    const zoom = wc.getZoomFactor();
+    const scale = screen.getDisplayMatching(bw.getBounds()).scaleFactor * zoom;
     const n = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+    this.rememberTile(which, {
+      x: n(rect.x) * zoom,
+      y: n(rect.y) * zoom,
+      width: Math.max(1, n(rect.width) * zoom),
+      height: Math.max(1, n(rect.height) * zoom),
+    });
     return {
       show: true,
       canvas: which,
       hwnd: bw.getNativeWindowHandle(),
       rect: { x: n(rect.x) * scale, y: n(rect.y) * scale, width: Math.max(1, n(rect.width) * scale), height: Math.max(1, n(rect.height) * scale) },
     };
+  }
+
+  /** Preview tiles in DIP, from the content origin. Empty when a picture's preview is hidden. */
+  previewRects() {
+    return [...this.tiles.values()];
+  }
+
+  rememberTile(which, rect) {
+    const prev = this.tiles.get(which) ?? null;
+    if (rect && prev && prev.x === rect.x && prev.y === rect.y && prev.width === rect.width && prev.height === rect.height) return;
+    if (!rect && !this.tiles.has(which)) return;
+    if (rect) this.tiles.set(which, rect);
+    else this.tiles.delete(which);
+    this.onPreview();
+  }
+
+  dropTiles() {
+    if (!this.tiles.size) return;
+    this.tiles.clear();
+    this.onPreview();
+  }
+
+  /** open / closed / stats from the engine. Either picture streaming counts as live. */
+  watchLive(event, data) {
+    if (event === "stats") {
+      if (data?.priority) this.priority = reportPriority(data.priority);
+      this.noteLive(data?.canvas, data?.live);
+    } else if (event === "open") this.noteLive(data?.canvas, true);
+    else if (event === "closed") this.noteLive(data?.canvas, false);
+  }
+
+  noteLive(canvas, live) {
+    const next = noteStream(this.streams, canvas, live);
+    this.streams = next.map;
+    if (next.streaming === this.streaming) return;
+    this.streaming = next.streaming;
+    this.onLive(this.streaming);
+  }
+
+  clearLive() {
+    if (!this.streaming && this.streams.size === 0) return;
+    this.streams = new Map();
+    const was = this.streaming;
+    this.streaming = false;
+    if (was) this.onLive(false);
   }
 
   /** Asks the engine to shut down (killed after `killAfterMs`); resolves once it has exited. */

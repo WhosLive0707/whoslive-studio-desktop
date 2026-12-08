@@ -1,0 +1,22 @@
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+html, body { margin: 0; background: #0d1420; }
+body { display: inline-block; }
+#bar {
+  display: flex; align-items: center; gap: 8px; height: 26px; width: max-content; padding: 0 8px 0 10px;
+  border: 1px solid #1a8f86; background: #0d1420; color: #e6edf5;
+  font: 12px/1 "Segoe UI", system-ui, -apple-system, sans-serif; white-space: nowrap; user-select: none;
+}
+#bar::before {
+  content: ""; width: 6px; height: 6px; border-radius: 50%; background: #00e5b0; flex: none;
+}
+#bar[data-phase="ready"]::before { background: #7ec8ff; }
+#bar[data-phase="error"]::before { background: #ff5a72; }
+#bar[data-phase="error"] #text { color: #ffb4c0; }
+#warning { color: #ffd27a; }
+button {
+  height: 20px; padding: 0 10px; border: 1px solid #2c3d52; border-radius: 999px; background: transparent;
+  color: inherit; font: inherit; font-weight: 600; cursor: pointer;
+}
+button.main { border: 0; background: linear-gradient(90deg, #0077cf, #00e5b0); color: #fff; }
+button:disabled { opacity: 0.45; cursor: default; }

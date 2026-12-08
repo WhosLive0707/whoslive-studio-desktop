@@ -5,14 +5,20 @@
 // in a capture driver or encoder takes down the engine, never Studio's window: client.js restarts it.
 //
 // Messages in: { id, type, args } (see HANDLERS). Replies: { id, ok, result | error }. Events out: { event, data }.
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { open as openFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { encoderInfo, encoderSettings, pickEncoder } from "./encoders.js";
 import { itemTransform, levelToFactor, sameTransform, smoothFactor } from "./layout.js";
+import { circlePng } from "./maskImage.js";
+import { materializeSource, winMediaDir } from "./mediaFiles.js";
 import { diffScene, emptyDiff, planScene } from "./scene.js";
 import { RelayLink } from "./relay.js";
 import { AUDIO_ONLY } from "./sources.js";
+import { beginEnginePriority } from "./priority.js";
+import { BROWSER_FILES_MS, BROWSER_SOURCE, browserLoadNow, browserPaths, parkBrowser, unparkBrowser, warmFiles } from "./browserEngine.js";
+import { applyWindowsPriority } from "./winPriority.js";
 import { clipLayer, programItem, programLayer, programMap, programRegion } from "./vertical.js";
 
 /* global require */
@@ -62,12 +68,45 @@ const st = {
   levels: new Map(), // studio id -> dB (magnitude)
   sizes: new Map(), // studio id -> { width, height }
   factors: new Map(), // layer id -> current Scale to sound factor
-  displays: new Map(), // "main" | "vertical" -> preview display name
+  displays: new Map(), // "main" | "vertical" | "output" -> preview display name
   // Where Studio wants each picture's preview ({ hwnd, rect, show }): the vertical one is made once its canvas exists.
+  // "output": the vertical picture in the app's output window (main.js), for TikTok LIVE Studio's Window capture.
   previews: new Map(),
+  // Studio took the vertical picture away while the output window showed it: it goes once that window closes.
+  vOffPending: false,
   failedEncoders: [],
   timers: [],
+  // Inputs a scene switch took out of every picture, kept alive (as OBS keeps a source that's in another scene) so
+  // switching back reuses them instead of tearing down and restarting cameras, game captures and browser pages.
+  // id -> { input, plan, at }. Released after PARK_MS unused, or oldest first past PARK_MAX (parkSweep).
+  parked: new Map(),
+  // Chroma key / mask we added, so a later scene can take them off without touching the opacity or gain filters.
+  sourceFilters: new Map(),
+  filterKey: new Map(),
+  // Overlay page id ("m0", "v1") -> fps the page asked for while it is or isn't animating. Not written into the plan,
+  // so a scene update that still says 30 doesn't undo an idle page.
+  pace: new Map(),
+  /** What priority actually landed: { process, gpu }. Null names mean that part was refused or isn't Windows. */
+  priority: { process: null, gpu: null },
+  appData: "",
+  mediaDir: "",
+  circleMask: "",
+  // OBS's browser source, parked while OBS starts (browserEngine.js) and loaded once Studio wants an overlay or a
+  // browser page. `later`: this engine loads it on demand; `loaded`: tried (`ok`: and it loaded); `since`: when Studio
+  // first asked for one; `warmMs`: how long the antivirus took over its files.
+  browser: { later: false, loaded: false, ok: false, warmed: false, warmMs: null, since: null, timer: null, bin: "", data: "", folder: "" },
+  // When Studio's last call came in or finished: the overlay part loads in a quiet moment.
+  lastCallAt: 0,
 };
+
+/** How long a source no scene shows stays ready, and how many are kept at most. Game capture and browser pages are
+ *  not parked at all: a hooked game and a Chromium page are the memory that stacked up across scene switches. */
+export const PARK_MS = 60_000;
+export const PARK_MAX = 2;
+/** Kinds that are never parked. Game capture holds a hook in the game; a browser source is a whole Chromium page
+ *  (an overlay plane draws at 30 fps until it says it's idle). Sound-only sources stay on their own channel. The
+ *  vertical picture's program copies are scenes. A media file is cheap to reopen and would keep looping unwatched. */
+const NO_PARK = new Set(["overlay", "program", "program-blur", "mic", "speakers", "app-audio", "media", "game", "browser"]);
 
 const emit = (event, data) => parent.postMessage({ event, data });
 const log = (stage, level, msg) => emit("log", { stage, level, msg: String(msg).slice(0, 500) });
@@ -76,13 +115,72 @@ const fromObsName = (n) => (typeof n === "string" && n.startsWith("wl-") ? n.sli
 
 /* ---------------- start and stop ---------------- */
 
+function publishPriority(next) {
+  if (st.priority.process === next.process && st.priority.gpu === next.gpu) return;
+  st.priority = next;
+  log("priority", "info", `process ${next.process ?? "unchanged"}, gpu ${next.gpu ?? "unchanged"}`);
+}
+
+/** Above Normal on obs64, and OBS's GPU scheduling class. A missing API or a refused class stays at what Windows gave it. */
+function raisePriority(osn) {
+  beginEnginePriority({
+    platform: process.platform,
+    rootPid: process.pid,
+    setProcess: () => {
+      if (typeof osn.NodeObs.SetProcessPriority !== "function") return false;
+      // Runs inside obs64 (obs-studio-node's server): SetPriorityClass(ABOVE_NORMAL), which needs no administrator.
+      osn.NodeObs.SetProcessPriority("AboveNormal");
+      return true;
+    },
+    applyNative: (pid) => applyWindowsPriority(pid),
+    onResult: publishPriority,
+  });
+  // OBS's graphics setting "force GPU as render device". Already the default; setting it keeps the config there.
+  try {
+    osn.NodeObs.SetForceGPURendering?.(true);
+  } catch {
+    /* the build doesn't expose it, or it refused: the engine still renders */
+  }
+}
+
 function init({ dir, appData, version }) {
-  if (st.osn) return { ready: true, encoders: st.osn.VideoEncoderFactory.types() };
+  if (st.osn) return { ready: true, encoders: st.osn.VideoEncoderFactory.types(), priority: st.priority };
   st.dir = dir;
+  st.appData = typeof appData === "string" ? appData : "";
+  st.mediaDir = winMediaDir(st.appData);
+  // OBS's browser source (browserEngine.js): parked while OBS starts, so OBS starts without it; its files are looked at
+  // meanwhile, and it loads once Studio wants an overlay. Not parked (in use, a read-only install): OBS loads it now.
+  const paths = browserPaths(dir);
+  const parked = parkBrowser(paths, { existsSync, renameSync });
+  const t0 = Date.now();
+  Object.assign(st.browser, { later: false, loaded: false, ok: false, warmed: false, warmMs: null, since: null, bin: paths.bin, data: paths.data, folder: paths.folder });
+  if (parked) {
+    // Never waited on for more than BROWSER_FILES_MS: past that it loads anyway (and the antivirus finishes then).
+    const capped = new Promise((r) => setTimeout(() => r({ ms: BROWSER_FILES_MS, files: -1 }), BROWSER_FILES_MS).unref?.());
+    void Promise.race([warmFiles(paths.folder, openFile), capped]).then((r) => {
+      st.browser.warmed = true;
+      st.browser.warmMs = r.ms;
+      emit("startup", { step: "overlay-files", ms: r.ms, files: r.files, sinceInit: Date.now() - t0 });
+      browserSoon();
+    });
+  }
   const osn = req(path.join(dir, "index.js"));
-  osn.IPC.host(`whoslive-engine-${process.pid}-${Date.now()}`);
-  osn.NodeObs.SetWorkingDirectory(dir);
-  const code = osn.NodeObs.OBS_API_initAPI({ language: "en-US", appDataPath: appData, version: String(version || "0"), crashServerUrl: "" });
+  let code;
+  try {
+    osn.IPC.host(`whoslive-engine-${process.pid}-${Date.now()}`);
+    osn.NodeObs.SetWorkingDirectory(dir);
+    code = osn.NodeObs.OBS_API_initAPI({ language: "en-US", appDataPath: appData, version: String(version || "0"), crashServerUrl: "" });
+  } finally {
+    // Back under its own name straight away: OBS's Chromium helper processes load it from there. Still parked (it
+    // couldn't be put back): the overlay part doesn't load this time, and its sources say they couldn't start.
+    if (parked) {
+      st.browser.later = unparkBrowser(paths, { existsSync, renameSync });
+      if (!st.browser.later) {
+        st.browser.loaded = true;
+        log("browser", "error", "OBS's browser source couldn't be put back after OBS started");
+      }
+    }
+  }
   if (code !== OBS.success) {
     try {
       osn.NodeObs.InitShutdownSequence();
@@ -93,6 +191,15 @@ function init({ dir, appData, version }) {
     throw new Error(initError(code));
   }
   st.osn = osn;
+  // CEF paints browser sources (overlay pages included) on the GPU. OBS reads this before the first browser source
+  // starts; without it every overlay page is software-rendered on top of the encode.
+  try {
+    osn.NodeObs.SetBrowserAcceleration(true);
+    log("browser", "info", "hardware acceleration on");
+  } catch (e) {
+    log("browser", "error", `hardware acceleration: ${e?.message ?? e}`);
+  }
+  raisePriority(osn);
   osn.NodeObs.RegisterVolmeterCallback(onLevels);
   // obs-studio-node only polls the meters from the worker that RegisterSourceCallback starts: without it no levels ever
   // arrive (every meter in Studio stays empty and Scale to sound never moves).
@@ -107,7 +214,64 @@ function init({ dir, appData, version }) {
   st.timers.push(setInterval(soundTick, 33));
   st.timers.push(setInterval(sizeTick, 500));
   st.timers.push(setInterval(statsTick, 1000));
-  return { ready: true, encoders: osn.VideoEncoderFactory.types() };
+  st.timers.push(setInterval(() => parkSweep(), 30_000));
+  return { ready: true, encoders: osn.VideoEncoderFactory.types(), priority: st.priority };
+}
+
+/* ---------------- the overlay part (OBS's browser source, loaded on demand) ---------------- */
+
+/** Studio wants a browser source that doesn't exist yet (its scene asked before the overlay part loaded). */
+function browserWanted() {
+  for (const [id, input] of wanted(st.plan, st.vplan)) if (input.obsId === BROWSER_SOURCE && !st.inputs.has(id)) return true;
+  return false;
+}
+
+/** Loads the overlay part when it's time (browserLoadNow), checking again shortly when it isn't yet. */
+function browserSoon(delay = 0) {
+  const b = st.browser;
+  if (!b.later || b.loaded || b.timer) return;
+  b.timer = setTimeout(() => {
+    b.timer = null;
+    if (!st.osn || b.loaded) return;
+    const wants = browserWanted();
+    // Studio took its overlays away before the load: nothing to load for until it asks again.
+    if (!wants) b.since = null;
+    const when = browserLoadNow({ wanted: wants, warmed: b.warmed, now: Date.now(), lastCall: st.lastCallAt, since: b.since ?? Date.now() });
+    if (when.now) loadBrowser();
+    else if (when.retryMs) browserSoon(when.retryMs);
+  }, delay);
+}
+
+/**
+ * Loads obs-browser into OBS, then makes the browser sources Studio asked for meanwhile and puts their layers in
+ * place. OBS answers nothing while it loads (usually well under a second once its files were looked at): "busy" and
+ * "idle" tell the app, which holds its calls' time limits meanwhile (client.js) so none of them fails for the wait.
+ */
+function loadBrowser() {
+  const b = st.browser;
+  const osn = st.osn;
+  const t0 = Date.now();
+  emit("busy", { why: "overlay" });
+  let ok = false;
+  try {
+    const m = osn.ModuleFactory.open(b.bin, b.data);
+    ok = m?.initialize?.() === true;
+    if (!ok) log("browser", "error", "OBS's browser source didn't start");
+  } catch (e) {
+    log("browser", "error", `OBS's browser source couldn't load: ${e?.message ?? e}`);
+  } finally {
+    emit("idle", {});
+  }
+  // Tried once: what fails from here on says so as it always did ("This source couldn't start in the engine").
+  b.loaded = true;
+  b.ok = ok;
+  emit("startup", { step: "overlay-engine", ok, ms: Date.now() - t0, waited: b.since ? t0 - b.since : null, filesMs: b.warmMs });
+  for (const [id, input] of wanted(st.plan, st.vplan)) if (input.obsId === BROWSER_SOURCE && !st.inputs.has(id)) createInput(osn, input);
+  if (st.plan) syncLayers(mainCol(), st.plan.layers);
+  if (st.vplan) {
+    syncLayers(vCol(), st.vplan.layers);
+    syncPrograms();
+  }
 }
 
 function initError(code) {
@@ -119,6 +283,8 @@ function initError(code) {
 function shutdown() {
   for (const t of st.timers) clearInterval(t);
   st.timers = [];
+  clearTimeout(st.browser.timer);
+  st.browser.timer = null;
   for (const out of [...st.outs.values()]) {
     try {
       stopOutput(true, out);
@@ -137,6 +303,7 @@ function shutdown() {
     for (const ch of st.channels.values()) osn.Global.setOutputSource(ch, null);
     dropVertical();
     for (const { item } of st.items.values()) item.remove();
+    for (const [id, p] of [...st.parked]) releaseParked(id, p);
     for (const [id, i] of st.inputs) if (!st.progs.has(id)) i.release();
     osn.Global.setOutputSource(0, null);
     st.transition?.release();
@@ -243,17 +410,25 @@ function syncInputs(before, after) {
   const gone = new Set([...d.removeInputs, ...recreated]);
   // Layers on a source that goes (or comes back as another kind) go first, everywhere.
   for (const items of allItems()) for (const [lid, it] of [...items]) if (gone.has(it.layer.source)) removeItemFrom(items, lid);
-  for (const id of d.removeInputs) removeInput(id);
+  for (const id of d.removeInputs) {
+    const plan = before.get(id);
+    if (plan && !NO_PARK.has(plan.kind) && st.inputs.has(id)) parkInput(id, plan);
+    else removeInput(id);
+  }
   for (const input of d.recreateInputs) {
     removeInput(input.id);
     createInput(osn, input);
   }
-  for (const input of d.createInputs) createInput(osn, input);
+  for (const input of d.createInputs) if (!unparkInput(input)) createInput(osn, input);
+  parkSweep();
   for (const u of d.updateInputs) {
     const i = st.inputs.get(u.id);
     if (!i) continue;
     if (Object.keys(u.settings).length) i.update(u.settings);
     if (u.audio !== undefined && after.get(u.id)?.kind === "camera") i.muted = !u.audio;
+    if (u.filters) applyFilters(u.id, i, u.filters);
+    const plan = after.get(u.id);
+    if (plan?.kind === "overlay") reapplyPace(plan, i);
   }
   return !emptyDiff({ ...d, canvasChanged: false });
 }
@@ -303,7 +478,7 @@ function syncPrograms() {
 }
 
 function setScene(scene) {
-  const next = planScene(scene);
+  const next = planScene(prepareScene(scene));
   const canvasChanged = !st.plan || st.plan.canvas.width !== next.canvas.width || st.plan.canvas.height !== next.canvas.height || st.plan.canvas.fps !== next.canvas.fps;
   if (canvasChanged) {
     // A live stream keeps the picture it started with (the platforms need one resolution).
@@ -325,12 +500,20 @@ function setVerticalScene(scene) {
   const osn = st.osn;
   if (!scene || scene.off) {
     if (st.outs.has("vertical")) throw new Error("The vertical picture is live");
+    // The output window shows it (TikTok LIVE Studio is capturing it): it stays until that window closes, so going
+    // live, ending a stream or closing the 9:16 tile never turns TikTok's picture black.
+    if (st.vctx && st.previews.get("output")?.show) {
+      st.vOffPending = true;
+      return { changed: false, kept: "output" };
+    }
+    st.vOffPending = false;
     const before = wanted(st.plan, st.vplan);
     dropVertical();
     syncInputs(before, wanted(st.plan, null));
     return { changed: true };
   }
-  const next = planScene(scene);
+  const next = planScene(prepareScene(scene));
+  st.vOffPending = false;
   if (!st.vctx) {
     st.vctx = osn.VideoFactory.create();
     setCanvasOf(st.vctx, next.canvas);
@@ -348,12 +531,14 @@ function setVerticalScene(scene) {
   st.vplan = next;
   if (syncLayers(vCol(), next.layers)) changed = true;
   if (syncPrograms()) changed = true;
-  // Studio's vertical preview tile, asked for before the canvas existed (or after it was recreated), shows it now.
-  if (!st.displays.has("vertical") && st.previews.get("vertical")?.show) {
+  // Studio's vertical preview tile and the output window, asked for before the canvas existed (or after it was
+  // recreated), show it now.
+  for (const c of ["vertical", "output"]) {
+    if (st.displays.has(c) || !st.previews.get(c)?.show) continue;
     try {
-      placePreview("vertical");
+      placePreview(c);
     } catch (e) {
-      log("preview", "error", `vertical preview: ${e?.message ?? e}`);
+      log("preview", "error", `${c} preview: ${e?.message ?? e}`);
     }
   }
   return { changed };
@@ -361,8 +546,9 @@ function setVerticalScene(scene) {
 
 /** The vertical picture goes: its items, its program copies, its nested scene and canvas. */
 function dropVertical() {
-  // Its preview goes before its canvas (a display must never outlive the video context it draws).
+  // Its previews go before its canvas (a display must never outlive the video context it draws).
   dropDisplay("vertical");
+  dropDisplay("output");
   for (const [lid] of [...st.vitems]) removeItemFrom(st.vitems, lid);
   for (const p of st.progs.values()) for (const [lid] of [...p.items]) removeItemFrom(p.items, lid);
   try {
@@ -398,6 +584,12 @@ function createInput(osn, input) {
       st.inputs.set(input.id, scene.source);
       return;
     }
+    // An overlay or browser page before OBS's browser source has loaded: made (with its layers) once it has.
+    if (input.obsId === BROWSER_SOURCE && st.browser.later && !st.browser.loaded) {
+      st.browser.since ??= Date.now();
+      browserSoon();
+      return;
+    }
     const i = osn.InputFactory.create(input.obsId, obsName(input.id), input.settings);
     if (input.kind === "camera") i.muted = !input.audio;
     st.inputs.set(input.id, i);
@@ -413,13 +605,118 @@ function createInput(osn, input) {
       v.attach(i);
       st.volmeters.set(input.id, v);
     }
+    if (input.filters) applyFilters(input.id, i, input.filters);
+    if (input.kind === "overlay") reapplyPace(input, i);
   } catch (e) {
     log("source", "error", `${input.kind}: ${e?.message ?? e}`);
     emit("source-error", { id: input.id, kind: input.kind, message: "This source couldn't start in the engine." });
   }
 }
 
+/** A source no picture shows any more: out of the mix and meters, but alive for when a scene shows it again.
+ *  Silenced while parked: OBS still hands a live source's sound to audio monitoring (the streamer's headphones) when no
+ *  scene shows it, so a parked browser page or capture card must never be heard. Muted and monitoring off; both are
+ *  put back exactly when it's shown again (unparkInput), and a source that never comes back is released silent. */
+function parkInput(id, plan) {
+  const input = st.inputs.get(id);
+  st.volmeters.get(id)?.destroy();
+  st.volmeters.delete(id);
+  st.levels.delete(id);
+  st.inputs.delete(id);
+  st.parked.delete(id);
+  let was = null;
+  try {
+    was = { muted: input.muted, monitoringType: input.monitoringType };
+    input.muted = true;
+    input.monitoringType = OBS.monitor.off;
+  } catch (e) {
+    // Can't be silenced: don't keep it alive at all.
+    log("source", "error", `park ${plan.kind}: ${e?.message ?? e}`);
+    st.inputs.set(id, input);
+    removeInput(id);
+    return;
+  }
+  st.parked.set(id, { input, plan, at: Date.now(), was });
+}
+
+/** The same source coming back (same kind and OBS type): the parked input again, with any changed settings. */
+function unparkInput(plan) {
+  const p = st.parked.get(plan.id);
+  if (!p) return false;
+  st.parked.delete(plan.id);
+  if (p.plan.kind !== plan.kind || p.plan.obsId !== plan.obsId) {
+    releaseParked(plan.id, p);
+    return false;
+  }
+  const i = p.input;
+  try {
+    const changed = {};
+    let any = false;
+    for (const [k, v] of Object.entries(plan.settings ?? {})) {
+      if (JSON.stringify(p.plan.settings?.[k]) !== JSON.stringify(v)) {
+        changed[k] = v;
+        any = true;
+      }
+    }
+    if (any) i.update(changed);
+    // Its sound as it was before parking, then the camera rule and the mixer (which may have changed meanwhile).
+    if (p.was) {
+      i.monitoringType = p.was.monitoringType;
+      i.muted = p.was.muted;
+    }
+    if (plan.kind === "camera") i.muted = !plan.audio;
+    if (JSON.stringify(p.plan.filters ?? []) !== JSON.stringify(plan.filters ?? [])) applyFilters(plan.id, i, plan.filters ?? []);
+  } catch (e) {
+    log("source", "error", `reuse ${plan.kind}: ${e?.message ?? e}`);
+    releaseParked(plan.id, p);
+    return false;
+  }
+  st.inputs.set(plan.id, i);
+  const mix = mixer.get(plan.id);
+  if (mix && (plan.kind !== "camera" || plan.audio)) applyMix(plan.id, i, mix);
+  try {
+    if (i.outputFlags & OBS.outputAudio) {
+      const v = st.osn.VolmeterFactory.create(OBS.faderIEC);
+      v.attach(i);
+      st.volmeters.set(plan.id, v);
+    }
+  } catch {
+    /* meter only */
+  }
+  return true;
+}
+
+function releaseParked(id, p = st.parked.get(id)) {
+  st.parked.delete(id);
+  if (!p) return;
+  dropFilters(id, p.input);
+  dropVolume(id);
+  dropNoise(id);
+  st.sizes.delete(id);
+  try {
+    p.input.release();
+  } catch {
+    /* already gone */
+  }
+}
+
+/** Parked sources unused for PARK_MS go. Past PARK_MAX, a color goes before a camera or capture, then the oldest. */
+function parkVictim() {
+  let pick = null;
+  for (const [id, p] of st.parked) {
+    if (!pick || (p.plan.kind === "color" && st.parked.get(pick).plan.kind !== "color")) pick = id;
+  }
+  return pick;
+}
+function parkSweep(now = Date.now()) {
+  for (const [id, p] of [...st.parked]) if (now - p.at > PARK_MS) releaseParked(id, p);
+  while (st.parked.size > PARK_MAX) releaseParked(parkVictim());
+}
+
 function removeInput(id) {
+  if (st.parked.has(id)) releaseParked(id);
+  dropFilters(id, st.inputs.get(id));
+  dropNoise(id);
   st.volmeters.get(id)?.destroy();
   st.volmeters.delete(id);
   dropVolume(id);
@@ -472,6 +769,21 @@ function removeItemFrom(items, id, main = items === st.items) {
   }
   items.delete(id);
   if (main) {
+    // The layer's opacity filter goes with it (left on its source it keeps drawing, and stacks up every time the
+    // layer comes back).
+    const f = st.filters.get(id);
+    if (f) {
+      try {
+        it.input?.removeFilter(f);
+      } catch {
+        /* source gone */
+      }
+      try {
+        f.release();
+      } catch {
+        /* gone */
+      }
+    }
     st.filters.delete(id);
     st.factors.delete(id);
   }
@@ -760,6 +1072,18 @@ function removeFromMix(id) {
   }
 }
 
+/** A removed source's noise filter (released, not left in the map). */
+function dropNoise(id) {
+  const n = noiseFilters.get(id);
+  if (!n) return;
+  noiseFilters.delete(id);
+  try {
+    n.filter.release();
+  } catch {
+    /* gone with its source */
+  }
+}
+
 /** Studio's mic noise suppression, as OBS's own Noise Suppression filter (RNNoise), so a saved setup sounds the same. */
 const noiseFilters = new Map();
 function setNoiseSuppression(id, input, on) {
@@ -793,6 +1117,15 @@ function handleBuffer(h) {
 
 /** Which picture a preview is about: "main" (default) or "vertical". */
 const previewCanvas = (c) => (c === "vertical" ? "vertical" : "main");
+const DISPLAY_NAMES = { main: "wl-preview", vertical: "wl-preview-vertical", output: "wl-output-vertical" };
+/**
+ * Room around the picture in the main preview, in OBS pixels (OBS takes about half as much above and below). OBS draws
+ * the selection box 1 pixel outside the layer, so with no room the side of a layer that fills the picture lands
+ * outside the preview and isn't drawn: the left side when the preview is a little taller than the picture, the bottom
+ * when it's a little wider. For a 16:9 picture, 2 is the least that keeps all four sides of the box on screen (2 at
+ * the sides, 1 above and below), and it moves the picture in by at most 2 pixels from where Studio placed the tile.
+ */
+export const PREVIEW_UI_ROOM = 2;
 
 function dropDisplay(canvas) {
   const name = st.displays.get(canvas);
@@ -809,7 +1142,8 @@ function dropDisplay(canvas) {
 function placePreview(canvas) {
   const osn = st.osn;
   const want = st.previews.get(canvas);
-  const ctx = canvas === "vertical" ? st.vctx : st.ctx;
+  // The output window shows the vertical picture too.
+  const ctx = canvas === "main" ? st.ctx : st.vctx;
   let name = st.displays.get(canvas);
   if (!want?.show) {
     if (name) osn.NodeObs.OBS_content_moveDisplay(name, -32000, -32000);
@@ -817,14 +1151,16 @@ function placePreview(canvas) {
   }
   if (!ctx) return { shown: false, waiting: true };
   if (!name) {
-    name = canvas === "vertical" ? "wl-preview-vertical" : "wl-preview";
+    name = DISPLAY_NAMES[canvas];
     osn.NodeObs.OBS_content_createDisplay(handleBuffer(want.hwnd), name, OBS.renderMain, false, ctx);
     st.displays.set(canvas, name);
     // OBS's own editing UI in the main preview: the selection box and handles around the selected layer, as in OBS.
     // The vertical picture's layers are edited in Studio, so its preview is just the picture.
     osn.NodeObs.OBS_content_setShouldDrawUI(name, canvas === "main");
-    osn.NodeObs.OBS_content_setPaddingSize(name, 0);
-    osn.NodeObs.OBS_content_setPaddingColor(name, 5, 7, 15);
+    osn.NodeObs.OBS_content_setPaddingSize(name, canvas === "main" ? PREVIEW_UI_ROOM : 0);
+    // The output window is black around the picture (TikTok LIVE Studio captures all of it).
+    if (canvas === "output") osn.NodeObs.OBS_content_setPaddingColor(name, 0, 0, 0);
+    else osn.NodeObs.OBS_content_setPaddingColor(name, 5, 7, 15);
   }
   const { rect } = want;
   osn.NodeObs.OBS_content_moveDisplay(name, Math.round(rect.x), Math.round(rect.y));
@@ -845,6 +1181,33 @@ function preview({ hwnd, rect, show, canvas }) {
   }
   st.previews.set(c, { hwnd, rect, show: true });
   return placePreview(c);
+}
+
+/**
+ * The vertical picture in the app's output window ("WhosLive Output (TikTok)", main.js), for TikTok LIVE Studio's
+ * Window capture: an OBS display filling that window. Called by main only, never by the page (main.js refuses it from
+ * Studio): the window handle and its size come from the app. show false (the window closed or was minimized) takes
+ * the display away; the next show makes one on whatever window main gives. While it shows, the vertical picture
+ * stays even if Studio takes it away (setVerticalScene); that happens once the window is gone.
+ */
+function outputWindow({ hwnd, rect, show }) {
+  const had = st.previews.get("output");
+  if (!show || !hwnd || !rect) {
+    st.previews.delete("output");
+    dropDisplay("output");
+    if (st.vOffPending) {
+      try {
+        setVerticalScene({ off: true });
+      } catch (e) {
+        log("preview", "error", `vertical off after the output window: ${e?.message ?? e}`);
+      }
+    }
+    return { shown: false };
+  }
+  // Another window (closed and opened again): a new display on it.
+  if (had?.hwnd && !handleBuffer(had.hwnd).equals(handleBuffer(hwnd))) dropDisplay("output");
+  st.previews.set("output", { hwnd, rect, show: true });
+  return placePreview("output");
 }
 
 /* ---------------- streaming ---------------- */
@@ -1027,9 +1390,9 @@ function statsTick() {
             secs: Math.round((Date.now() - out.startedAt) / 1000),
           }
         : { live: false, skippedFrames: ctx?.skippedFrames ?? 0, encodedFrames: ctx?.encodedFrames ?? 0 };
-    emit("stats", { ...common, ...live(st.outs.get("main"), st.ctx) });
+    emit("stats", { ...common, ...live(st.outs.get("main"), st.ctx), priority: st.priority });
     const v = st.outs.get("vertical");
-    if (v) emitFor("vertical", "stats", { ...common, ...live(v, st.vctx) });
+    if (v) emitFor("vertical", "stats", { ...common, ...live(v, st.vctx), priority: st.priority });
   } catch {
     /* engine going down */
   }
@@ -1064,6 +1427,8 @@ async function describe({ shots = false } = {}) {
     programs: [...st.progs].map(([id, p]) => ({ id, size: [p.scene.source?.width, p.scene.source?.height], items: [...p.items.values()].map(one) })),
     nest: st.vnest ? one({ item: st.vnest, layer: { id: "vnest", source: "wl-vertical" }, input: st.vscene?.source }) : null,
     canvases: [st.ctx?.canvasId ?? null, st.vctx?.canvasId ?? null],
+    displays: Object.fromEntries(st.displays),
+    browser: { later: st.browser.later, loaded: st.browser.loaded, ok: st.browser.ok, filesMs: st.browser.warmMs },
   };
   if (shots) {
     const dir = path.join(os.tmpdir(), "wl-describe");
@@ -1082,6 +1447,147 @@ async function describe({ shots = false } = {}) {
   return out;
 }
 
+/** Bytes Studio sent for an image or video become a file in the engine's data folder before the scene is planned. */
+function prepareScene(scene) {
+  if (!scene || !Array.isArray(scene?.sources) || !st.mediaDir) return scene;
+  let changed = false;
+  const sources = scene.sources.map((s) => {
+    if (!s || (s.kind !== "image" && s.kind !== "media") || s.file || (s.bytes == null && s.data == null)) return s;
+    try {
+      const next = materializeSource(s, st.mediaDir, (file, buf) => {
+        mkdirSync(path.win32.dirname(file), { recursive: true });
+        writeFileSync(file, buf);
+      });
+      if (next !== s) changed = true;
+      return next;
+    } catch (e) {
+      log("source", "error", `file: ${e?.message ?? e}`);
+      return s;
+    }
+  });
+  return changed ? { ...scene, sources } : scene;
+}
+
+/** OBS's mask filter needs a file. One circle, written once, shared by every source that asks for it. */
+function circleMaskPath() {
+  if (st.circleMask) return st.circleMask;
+  const dir = st.appData ? path.join(st.appData, "masks") : path.join(os.tmpdir(), "wl-masks");
+  mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, "circle.png");
+  if (!existsSync(file)) writeFileSync(file, circlePng(256));
+  st.circleMask = file;
+  return file;
+}
+
+function dropFilters(id, input) {
+  const list = st.sourceFilters.get(id) ?? [];
+  st.sourceFilters.delete(id);
+  st.filterKey.delete(id);
+  for (const f of list) {
+    try {
+      input?.removeFilter(f);
+    } catch {
+      /* source already gone */
+    }
+    try {
+      f.release?.();
+    } catch {
+      /* gone */
+    }
+  }
+}
+
+/** Chroma key and mask on a camera, image or video. Only the filters we added are replaced. */
+function applyFilters(id, input, filters) {
+  const key = JSON.stringify(filters ?? []);
+  if (st.filterKey.get(id) === key) return;
+  dropFilters(id, input);
+  const made = [];
+  for (const spec of filters ?? []) {
+    try {
+      const settings = { ...spec.settings };
+      if (spec.shape === "circle") settings.image = circleMaskPath();
+      const f = st.osn.FilterFactory.create(spec.obsId, obsName(`${id}-${spec.name}`), settings);
+      input.addFilter(f);
+      made.push(f);
+    } catch (e) {
+      log("source", "error", `filter ${spec?.name}: ${e?.message ?? e}`);
+    }
+  }
+  st.sourceFilters.set(id, made);
+  st.filterKey.set(id, key);
+}
+
+/** "m0" / "v1" from an overlay page URL, or null. */
+function overlayPageOf(url) {
+  try {
+    const u = new URL(String(url ?? ""));
+    const plane = u.searchParams.get("plane");
+    if (!/^\d{1,2}$/.test(plane ?? "")) return null;
+    return `${u.searchParams.get("canvas") === "v" ? "v" : "m"}${plane}`;
+  } catch {
+    return null;
+  }
+}
+
+/** The stream's fps for this picture, so an overlay is never sampled faster than frames that actually go out. */
+function streamFpsFor(page) {
+  const plan = String(page).startsWith("v") ? st.vplan : st.plan;
+  const n = Math.round(Number(plan?.canvas?.fps));
+  return n >= 1 && n <= 60 ? n : 60;
+}
+
+function paceCap(page, fps) {
+  return Math.max(1, Math.min(fps, streamFpsFor(page)));
+}
+
+/** The page's idle pace wins over the fps baked into the scene, until the page says it's animating again. */
+function reapplyPace(plan, live) {
+  const page = overlayPageOf(plan.settings?.url) ?? "";
+  const asked = st.pace.get(page);
+  if (!asked) return;
+  const n = paceCap(page, asked);
+  if (live.settings?.fps === n) return;
+  try {
+    live.update({ fps: n });
+  } catch (e) {
+    log("source", "error", `overlay fps: ${e?.message ?? e}`);
+  }
+}
+
+function setOverlayPace({ page, fps }) {
+  const n = Math.round(Number(fps));
+  if (typeof page !== "string" || !/^[mv]\d{1,2}$/.test(page) || n < 1 || n > 60) return { ok: false };
+  st.pace.set(page, n);
+  const applied = paceCap(page, n);
+  let updated = 0;
+  for (const plan of [st.plan, st.vplan]) {
+    if (!plan) continue;
+    for (const [id, input] of plan.inputs) {
+      if (input.kind !== "overlay" || overlayPageOf(input.settings?.url) !== page) continue;
+      const live = st.inputs.get(id);
+      if (!live || live.settings?.fps === applied) continue;
+      try {
+        live.update({ fps: applied });
+        updated++;
+      } catch (e) {
+        log("source", "error", `overlay fps: ${e?.message ?? e}`);
+      }
+    }
+  }
+  return { ok: true, updated };
+}
+
+/** Smoke and unit tests. Not one of Studio's calls (the app's client never sends it). */
+function debug(args) {
+  if (args?.op === "parked") return { ids: [...st.parked.keys()], max: PARK_MAX, ms: PARK_MS };
+  if (args?.op === "sweep") {
+    parkSweep(Number.isFinite(args.now) ? args.now : Date.now());
+    return { ids: [...st.parked.keys()] };
+  }
+  return { ok: false };
+}
+
 const HANDLERS = {
   init,
   shutdown,
@@ -1090,22 +1596,27 @@ const HANDLERS = {
   setVerticalScene: need(setVerticalScene),
   setAudio: need(setAudio),
   preview: need(preview),
+  outputWindow: need(outputWindow),
   startStream: need(startStream),
   stopStream: need(stopStream),
   reconnectStream: need(reconnectStream),
+  setOverlayPace: need(setOverlayPace),
   describe: need(describe),
+  debug: need(debug),
 };
 
 parent.on("message", async (e) => {
   const { id, type, args } = e.data ?? {};
   const fn = HANDLERS[type];
   if (!fn) return parent.postMessage({ id, ok: false, error: `Unknown engine call ${type}` });
+  st.lastCallAt = Date.now();
   try {
     const result = await fn(args ?? {});
     parent.postMessage({ id, ok: true, result });
   } catch (err) {
     parent.postMessage({ id, ok: false, error: String(err?.message ?? err).slice(0, 500) });
   }
+  st.lastCallAt = Date.now();
   if (type === "shutdown") setTimeout(() => process.exit(0), 200);
 });
 

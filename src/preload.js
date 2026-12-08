@@ -49,6 +49,8 @@ if (hello?.trusted) {
       ipcRenderer.send("desktop:menu-items", Array.isArray(actions) ? actions.filter((a) => typeof a === "string") : []);
     },
     openExternal: (url) => ipcRenderer.send("desktop:open-external", url),
+    /** Memory (MB) of the app's processes and, on Windows, OBS's and its browser pages: Studio's resource samples. */
+    memory: () => ipcRenderer.invoke("desktop:memory"),
     /** Google sign-in's hand-back: the browser returns the approval through this app's URL scheme, and onReturn gets
      *  { handoffId, grant } for the page's own sign-in. null when the scheme couldn't be registered (use the code). */
     signIn: hello.signIn
@@ -73,6 +75,18 @@ if (hello?.trusted) {
     engine: hello.engine
       ? {
           version: 3,
+          /** What this build can do beyond version 3. The web keeps today's scenes when a flag is absent.
+           *  version stays 3: the web already uses version >= 4 with `pictures: true` for per-platform renditions.
+           *  The contract for each flag is in docs/native-engine.md, "Engine capabilities". */
+          capabilities: {
+            nativeImages: true,
+            nativeMedia: true,
+            chromaKey: true,
+            circleMask: true,
+            maxOverlayPlanes: 2,
+            overlayIdleFps: true,
+            outputWindow: true,
+          },
           /** preview(rect, show, "vertical") shows the vertical picture's own canvas in Studio's 9:16 tile. */
           verticalPreview: true,
           start: () => engineCall("init"),
@@ -90,13 +104,25 @@ if (hello?.trusted) {
             reconnect: (url, canvas) => engineCall("reconnectStream", { url, canvas }),
             stop: (canvas) => engineCall("stopStream", { canvas })
           },
+          /** The vertical picture in a window of its own, "WhosLive Output (TikTok)", for TikTok LIVE Studio's Window
+           *  capture (capabilities.outputWindow). OBS draws it there: the same picture the engine streams, and it stays
+           *  while the window is open, live or not, even if Studio takes the vertical picture away (setVerticalScene
+           *  null); it goes once the window closes. Studio still sends the vertical scene. open() opens it or brings it
+           *  forward; close() closes it; isOpen() resolves { open }. The "output-window" event ({ open }) says when it
+           *  opens and closes, including when the streamer closes it. */
+          outputWindow: {
+            open: () => ipcRenderer.invoke("engine:outputWindow", { open: true }),
+            close: () => ipcRenderer.invoke("engine:outputWindow", { open: false }),
+            isOpen: () => ipcRenderer.invoke("engine:outputWindow", { query: true })
+          },
           /** Studio's overlays on the engine's stream (src/engine/overlayFeed.js): where the overlay page connects
            *  ({ port, key }), and the compositor's messages for it (pictures as ArrayBuffers). */
           overlay: {
             endpoint: () => ipcRenderer.invoke("engine:overlayEndpoint"),
             post: (msg) => ipcRenderer.send("engine:overlay", msg)
           },
-          /** Events: open, relay, closed, format, output, stats, levels, encoder-failed, source-error, crashed. */
+          /** Events: open, relay, closed, format, output, stats, levels, encoder-failed, source-error, crashed,
+           *  output-window. */
           onEvent: (fn) => {
             if (typeof fn !== "function") return () => void 0;
             engineFns.add(fn);

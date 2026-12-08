@@ -38,7 +38,19 @@ app.whenReady().then(async () => {
     const win = new BrowserWindow({ width: 1280, height: 800, show: true });
     await win.loadURL("about:blank");
     const events = [];
-    const client = new EngineClient({ version: "smoke", log: (s, l, m) => console.log(`engine ${l} ${s}: ${m}`) });
+    const engineErrors = [];
+    const startup = [];
+    const client = new EngineClient({
+      version: "smoke",
+      log: (s, l, m) => {
+        if (l === "error") engineErrors.push(`${s}: ${m}`);
+        console.log(`engine ${l} ${s}: ${m}`);
+      },
+      onStartup: (s) => {
+        startup.push(s);
+        step(`startup: ${JSON.stringify(s)}`);
+      },
+    });
     client.setOwner(win.webContents);
     win.webContents.send = (_ch, event, data) => events.push({ event, data });
     const t0 = Date.now();
@@ -75,6 +87,14 @@ app.whenReady().then(async () => {
     await client.call("setScene", { canvas: { width: 1920, height: 1080, fps: 30 }, sources, layers });
     await client.call("preview", client.previewArgs(win.webContents, { rect: { x: 0, y: 0, width: 960, height: 540 }, show: true }));
     step("scene and preview up");
+    // OBS started without its browser source (parked while it started, src/engine/browserEngine.js); the engine loads
+    // it now that the scene wants the overlay. The overlay pixel check below proves its page draws in the stream.
+    if ((await client.post("describe", {})).browser?.later) {
+      for (let i = 0; i < 300 && !startup.some((s) => s.step === "overlay-engine"); i++) await new Promise((r) => setTimeout(r, 100));
+      const ready = startup.find((s) => s.step === "overlay-engine");
+      if (!ready?.ok) return fail(`OBS's browser source didn't load: ${JSON.stringify(ready ?? null)}`);
+      step(`browser source loaded ${ready.waited} ms after the scene asked for it (its load ${ready.ms} ms, its files ${ready.filesMs} ms)`);
+    }
     // The overlay page's browser starts with the scene; give it a moment before the stream starts.
     await new Promise((r) => setTimeout(r, 3000));
 
@@ -119,6 +139,26 @@ app.whenReady().then(async () => {
     step(`overlay pixels: top-left ${at(48, 27)}, top-right ${at(144, 27)}`);
     if (!near(at(48, 27), [255, 0, 255])) return fail("the overlay page isn't in the picture");
     if (!near(at(144, 27), [0x18, 0xc2, 0xb4])) return fail("the overlay page isn't see-through");
+
+    // Scene switches on the real OBS: a display or color the next scene doesn't show is parked (kept alive, muted,
+    // off monitoring) and reused when a scene shows it again. Game capture and browser pages are not parked. 20
+    // switches, with no engine or source error.
+    {
+      const base = { canvas: { width: 1920, height: 1080, fps: 30 } };
+      const a = { ...base, sources: [...sources, { id: "bg2", kind: "color", color: "#202020" }], layers: [...layers, { id: "L-bg2", source: "bg2", x: 0, y: 0, w: 480, h: 270 }] };
+      const b = { ...base, sources: sources.filter((x) => x.id !== "screen"), layers: layers.filter((x) => x.source !== "screen") };
+      await client.call("setAudio", { screen: { volume: 1, muted: false, monitor: "off" }, bg2: { volume: 1, muted: false, monitor: "off" } });
+      const before = engineErrors.length;
+      for (let i = 0; i < 20; i++) {
+        await client.call("setScene", a);
+        await client.call("setScene", b);
+      }
+      await client.call("setScene", { ...base, sources, layers });
+      const errs = engineErrors.slice(before);
+      if (errs.length) return fail(`scene switches: ${errs.join(" | ")}`);
+      if (events.some((e) => e.event === "source-error")) return fail(`source error: ${JSON.stringify(events.find((e) => e.event === "source-error").data)}`);
+      step("20 scene switches on the real engine: sources parked and reused, no errors");
+    }
 
     // The vertical picture on the engine's second canvas: the main picture (with its overlay) in the middle box,
     // the main picture blurred and dimmed behind it, streamed to its own relay link.

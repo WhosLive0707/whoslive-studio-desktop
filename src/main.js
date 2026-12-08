@@ -1,20 +1,28 @@
-import { app, BrowserWindow, desktopCapturer, dialog, globalShortcut, ipcMain, Menu, session, shell, webContents } from "electron";
+import { app, BrowserWindow, desktopCapturer, dialog, globalShortcut, ipcMain, Menu, net, session, shell, webContents } from "electron";
 import { autoUpdater } from "electron-updater";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { BrowserSources } from "./browserSources.js";
 import { captureKeyOk, findAgain, rememberPick } from "./captureMemory.js";
 import { CHANNEL, OFFICIAL } from "./channel.js";
+import { closeConfirmed, closeDecision, LIVE_CLOSE_DIALOG } from "./closeGuard.js";
 import { EngineClient, engineAvailable } from "./engine/client.js";
+import { EARLY_IDLE_MS, idleEarly } from "./engine/early.js";
 import { OverlayFeed } from "./engine/overlayFeed.js";
-import { AUTOPLAY_FREE, UA_FALLBACK } from "./names.js";
+import { OutputWindow } from "./outputWindow.js";
+import { memoryReportOf, parseObsProcessCsv, scopedObsMemory } from "./obsMemory.js";
+import { studioFrameRate } from "./studioPace.js";
+import { problemQuery, retryDelay, studioAnswered } from "./studioRetry.js";
+import { AUTOPLAY_FREE, DATA_DIR, UA_FALLBACK } from "./names.js";
 import { ObsReader } from "./obs.js";
 import { kindOf, pickCaptureSource } from "./picker.js";
 import { promptText } from "./prompt.js";
 import { loadSettings, MAX_LOCAL_PAGES, saveSettings } from "./settings.js";
 import { parseSignInReturn, signInLink } from "./signIn.js";
 import { chromeIdentity, cleanStudioUrl, MENU_ACTIONS, openTarget, originOf, STUDIO_CHOICES, trustedOrigins } from "./studio.js";
+import { UpdateBanner } from "./updateBanner.js";
 import { AppUpdates } from "./updates.js";
+import { createAppLog } from "./appLog.js";
 
 const DIST = __dirname;
 const ICON = path.join(DIST, "icon.png");
@@ -39,19 +47,77 @@ const isTrusted = (url) => {
   return !!o && trusted.has(o);
 };
 let win = null;
+/** The streamer already chose to end the live stream, so the close and the quit after it are not asked again. */
+let closeOk = false;
+/** A live-close dialog is already up. Another close or quit must not stack a second one. */
+let asking = false;
+/** Windows is shutting down, restarting, or logging off. A dialog here would hang the session. */
+let sessionEnding = false;
 let updates = null;
+/** Title-bar update notice. Not part of the page and not an OBS source. */
+let banner = null;
 let sources;
 const obs = new ObsReader();
-/** OBS's engine (libobs) for capture, encoding and streaming in the downloadable app: started on Studio's first call. */
+/** app-events.log (appLog.js): why a stream ended when the engine only says "stopped". */
+let appLogFn = null;
+const appLog = (event, fields) => (appLogFn ??= createAppLog(app.getPath(DATA_DIR)))(event, { live: !!engine?.streaming, ...fields });
+/** OBS's engine (libobs) for capture, encoding and streaming in the downloadable app: started at the app's launch
+ *  (startEngineEarly), so it's up, or nearly, when Studio's page has loaded and asks for it. */
 let engine = null;
-const useEngine = () => engine ??= new EngineClient({ version: app.getVersion(), log: (stage, level, msg) => { if (level === "error") console.error(`[engine] ${stage}: ${msg}`); } });
+const useEngine = () => engine ??= new EngineClient({
+  version: app.getVersion(),
+  log: (stage, level, msg) => {
+    if (stage === "priority") console.log(`[engine] ${msg}`);
+    else if (level === "error") {
+      console.error(`[engine] ${stage}: ${msg}`);
+      appLog("engine-error", { stage, msg });
+    }
+  },
+  onLive: (live) => {
+    updates?.setLive(live);
+    applyStudioPace();
+  },
+  onPreview: () => banner?.place(),
+  // How long OBS's browser source took to get ready ({ step: "overlay-files" | "overlay-engine", ms, ... }).
+  onStartup: (s) => appLog("engine-startup", s),
+});
+/**
+ * OBS starts with the app instead of when Studio's page asks for it, so the page's load and OBS's start overlap and
+ * the streamer's setup comes up sooner. Nobody using it within EARLY_IDLE_MS (signed out, say): it stops, and starts
+ * again when Studio asks. The second copy of the app (which hands over to the first and quits) never starts one.
+ */
+function startEngineEarly() {
+  if (!engineAvailable() || !app.hasSingleInstanceLock()) return;
+  const client = useEngine();
+  void client.warm().then((r) => appLog("engine-ready", { early: true, ...r }));
+  setTimeout(() => {
+    if (engine !== client || !idleEarly({ owner: client.owner, running: !!client.proc, streaming: client.streaming })) return;
+    appLog("engine-idle-stop", {});
+    void client.stop();
+  }, EARLY_IDLE_MS).unref?.();
+}
 /** Studio's overlays for the engine's stream (overlayFeed.js): started on Studio's first call. */
 let overlayFeed = null;
+// The vertical picture's own window for TikTok LIVE Studio's Window capture (outputWindow.js).
+const output = new OutputWindow({
+  engine: () => useEngine(),
+  icon: ICON,
+  notify: (owner, open) => {
+    if (owner && !owner.isDestroyed()) owner.send("engine:event", "output-window", { open });
+  },
+});
 /** The Studio page the overlay pages answer (its side of their video connections). */
 let overlayStudio = null;
 const useOverlayFeed = () => overlayFeed ??= new OverlayFeed({
   log: (stage, level, msg) => { if (level === "error") console.error(`[engine] ${stage}: ${msg}`); },
-  onPage: (m) => { if (overlayStudio && !overlayStudio.isDestroyed()) overlayStudio.send("engine:event", "overlay", m); }
+  onPage: (m) => {
+    // The overlay page's own pace. Studio doesn't need it; an older page never sends it.
+    if (m?.type === "pace") {
+      if (engine?.proc) void engine.call("setOverlayPace", { page: m.page, fps: m.fps }).catch(() => undefined);
+      return;
+    }
+    if (overlayStudio && !overlayStudio.isDestroyed()) overlayStudio.send("engine:event", "overlay", m);
+  }
 });
 let pendingAudio = null;
 /** The next screen share's picker is for this capture of Studio's: what's picked is remembered (capture.next). */
@@ -192,9 +258,26 @@ function setUpBridge() {
   ipcMain.handle("engine:call", async (e, type, args) => {
     const owner = sender(e);
     if (!engineAvailable()) throw new Error("The engine isn't part of this install");
+    // The output window's handle and size come from the app (engine:outputWindow), never from the page.
+    if (type === "outputWindow") throw new Error("Not a Studio call");
     const client = useEngine();
     client.setOwner(owner);
-    return client.call(String(type), type === "preview" ? client.previewArgs(owner, args ?? {}) : args ?? {});
+    const result = await client.call(String(type), type === "preview" ? client.previewArgs(owner, args ?? {}) : args ?? {});
+    // An engine that started (again, after a crash): the open output window gets its picture back.
+    if (type === "init") output.place();
+    return result;
+  });
+  // The vertical picture's own window, for TikTok LIVE Studio's Window capture: open (or bring forward), close, or
+  // ask whether it's open. Trusted Studio page only. The "output-window" event says when it opens and closes.
+  ipcMain.handle("engine:outputWindow", (e, o) => {
+    const owner = sender(e);
+    if (!engineAvailable()) throw new Error("The engine isn't part of this install");
+    if (o?.query) return { open: output.isOpen() };
+    if (o?.open === false) {
+      output.close();
+      return { open: false };
+    }
+    return output.open(owner);
   });
   // Studio's overlays (chat, text, alerts, images...) for the engine's stream: where the overlay page connects, and
   // Studio's compositor messages for it. Trusted Studio page only.
@@ -263,6 +346,7 @@ function setUpBridge() {
     shortcuts.delete(accel);
     return true;
   });
+  ipcMain.handle("desktop:memory", (e) => (sender(e), memoryReport()));
   ipcMain.handle("obs:list", (e) => (sender(e), obs.collections()));
   ipcMain.handle("obs:read", async (e, file2) => {
     sender(e);
@@ -298,9 +382,94 @@ function setUpBridge() {
     if (e.senderFrame?.url.startsWith(PAGES_URL)) void chooseStudio();
   });
 }
+/**
+ * Studio's page couldn't open (no answer, or the site said 404 or 5xx, say while a new version is being published).
+ * The problem page shows, and the app keeps checking on its own (2 s, 4 s, 8 s, then every 15 s) and puts Studio back
+ * the moment the site answers (studioRetry.js). A stream keeps going meanwhile: the engine streams, not the page.
+ */
+const studioRetry = { timer: null, attempt: 0 };
 function showProblem(code, url) {
   if (!win || win.isDestroyed()) return;
-  void win.loadFile(PAGE("offline.html"), { query: { url, code: String(code) } });
+  const live = !!engine?.streaming;
+  appLog("studio-unavailable", { code, live, attempt: studioRetry.attempt });
+  void win.loadFile(PAGE("offline.html"), { query: problemQuery(code, url, live) });
+  retryStudioLater();
+}
+function retryStudioLater() {
+  clearTimeout(studioRetry.timer);
+  studioRetry.timer = setTimeout(() => void retryStudio(), retryDelay(studioRetry.attempt++));
+}
+/** Studio opened: no more checks, and the next problem starts from the shortest wait. */
+function studioOpened() {
+  clearTimeout(studioRetry.timer);
+  studioRetry.timer = null;
+  studioRetry.attempt = 0;
+}
+const onProblemPage = () => !!win && !win.isDestroyed() && win.webContents.getURL().startsWith(PAGES_URL);
+async function retryStudio() {
+  // Only while the problem page is up: Try again, or another address, may already have taken over.
+  if (!onProblemPage()) return;
+  const url = studioUrl();
+  let status = 0;
+  try {
+    const probe = new URL(url);
+    probe.searchParams.set("wlcheck", String(Date.now()));
+    status = (await net.fetch(probe.toString(), { method: "GET", signal: AbortSignal.timeout(10_000) })).status;
+  } catch {
+    /* no answer yet */
+  }
+  if (!onProblemPage()) return;
+  if (!studioAnswered(status)) return retryStudioLater();
+  appLog("studio-back", { live: !!engine?.streaming, attempt: studioRetry.attempt });
+  void win.loadURL(url).catch(() => void 0);
+}
+let lastGone = 0;
+/** Studio's address with why its page went (gone=reason&code=exit code), read once by Studio for its crash count. */
+function withGone(url, d) {
+  try {
+    const u = new URL(url);
+    u.searchParams.set("gone", String(d?.reason ?? "unknown").slice(0, 32));
+    if (Number.isFinite(d?.exitCode)) u.searchParams.set("code", String(d.exitCode));
+    return u.toString();
+  } catch {
+    return url;
+  }
+}
+/** Memory of the app's own processes, and on Windows of the OBS this app started (not another OBS the creator has open). */
+async function memoryReport() {
+  const metrics = app.getAppMetrics();
+  const procs = metrics.map((m) => ({
+    type: m.type,
+    name: m.name ?? m.serviceName ?? null,
+    mb: Math.round((m.memory?.privateBytes ?? m.memory?.workingSetSize ?? 0) / 1024),
+    cpu: Math.round((m.cpu?.percentCPUUsage ?? 0) * 10) / 10
+  }));
+  const roots = metrics.map((m) => m.pid);
+  if (engine?.proc?.pid) roots.push(engine.proc.pid);
+  let obs = { obs64: 0, browserPages: 0, browserPageCount: 0 };
+  if (process.platform === "win32") {
+    try {
+      const { execFile } = await import("node:child_process");
+      const script = "Get-CimInstance Win32_Process -Filter \"Name = 'obs64.exe' OR Name = 'obs-browser-page.exe'\" | Select-Object Name,ProcessId,ParentProcessId,WorkingSetSize | ConvertTo-Csv -NoTypeInformation";
+      const out = await new Promise((res, rej) => execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { windowsHide: true, timeout: 4000 }, (err, so) => (err ? rej(err) : res(String(so ?? "")))));
+      obs = scopedObsMemory(parseObsProcessCsv(out), roots);
+    } catch {
+      /* not available: report the app's own processes only, never every obs64 on the PC */
+    }
+  }
+  return memoryReportOf(procs, obs, engine?.priority);
+}
+/** The Studio window's compositor. Full rate while setting up; low while the engine is live, and one frame a second
+ *  when that window is minimized or hidden. Timers stay on: this page still forwards overlays while a game covers it. */
+function applyStudioPace() {
+  const w = win;
+  if (!w || w.isDestroyed()) return;
+  const fps = studioFrameRate({ live: !!engine?.streaming, minimized: w.isMinimized(), visible: w.isVisible() });
+  try {
+    w.webContents.setFrameRate(fps);
+  } catch {
+    /* closing */
+  }
 }
 function watch(wc) {
   wc.setWindowOpenHandler(({ url }) => {
@@ -333,6 +502,7 @@ function watch(wc) {
       message: "Studio is still busy",
       detail: "You may be live or recording. Closing now stops it."
     });
+    appLog("busy-dialog", { answer: r === 0 ? "close-anyway" : "stay", url: wc.getURL() });
     if (r === 0) e.preventDefault();
   });
   wc.on("destroyed", () => {
@@ -369,38 +539,100 @@ function createWindow() {
   });
   if (settings.maximized) win.maximize();
   win.once("ready-to-show", () => win?.show());
+  for (const ev of ["minimize", "restore", "hide", "show"]) win.on(ev, () => applyStudioPace());
+  applyStudioPace();
   const wc = win.webContents;
   watch(wc);
   wc.on("did-fail-load", (_e, code, _desc, url, isMain) => {
     if (isMain && code !== -3 && isTrusted(url)) showProblem(0, studioUrl());
   });
   wc.on("did-navigate", (_e, url, status) => {
-    if (status >= 400 && isTrusted(url)) showProblem(status, studioUrl());
+    if (!isTrusted(url)) return;
+    if (status >= 400) showProblem(status, studioUrl());
+    else studioOpened();
   });
   wc.on("render-process-gone", (_e, d) => {
+    appLog("page-gone", { reason: d.reason, exitCode: d.exitCode });
     if (d.reason === "clean-exit") return;
-    const r = dialog.showMessageBoxSync(win, {
+    // Never a blocking dialog here: showMessageBoxSync froze the whole app (and with it the engine's calls) until
+    // someone answered. Studio comes straight back on its own; it learns why from the address, so the crash is
+    // counted (reason: "oom", "crashed", "killed"...). Only a second crash within two minutes asks what to do.
+    const now = Date.now();
+    const again = now - lastGone < 120_000;
+    lastGone = now;
+    const back = () => void win?.loadURL(withGone(studioUrl(), d)).catch(() => void 0);
+    if (!again) return back();
+    void dialog.showMessageBox(win, {
       type: "error",
       buttons: ["Reload Studio", "Quit"],
       defaultId: 0,
       title: "WhosLive Studio",
-      message: "Studio stopped unexpectedly",
-      detail: `(${d.reason})`
+      message: "Studio stopped again",
+      detail: `(${d.reason}) Your stream engine keeps running while Studio reloads.`
+    }).then(({ response }) => {
+      appLog("page-gone-dialog", { answer: response === 0 ? "reload" : "quit" });
+      response === 0 ? back() : app.quit();
     });
-    if (r === 0) void win?.loadURL(studioUrl());
-    else app.quit();
   });
-  win.on("close", () => {
+  // Shutdown and logoff emit session-end and then kill the process. Never prevent that, or the session hangs.
+  win.on("session-end", () => {
+    sessionEnding = true;
+  });
+  win.on("close", (e) => {
+    appLog("window-close", { focused: !!win?.isFocused(), minimized: !!win?.isMinimized() });
+    if (!sessionEnding && closeDecision({ live: !!engine?.streaming, confirmed: closeOk, restarting: !!updates?.restarting }) === "ask") {
+      e.preventDefault();
+      if (asking || !win || win.isDestroyed()) return;
+      asking = true;
+      if (win.isMinimized()) win.restore();
+      win.focus();
+      void dialog.showMessageBox(win, LIVE_CLOSE_DIALOG).then(({ response }) => {
+        asking = false;
+        const answer = closeConfirmed(response) ? "end" : "keep";
+        appLog("live-close-dialog", { answer, via: "window" });
+        if (answer !== "end" || !win || win.isDestroyed()) return;
+        closeOk = true;
+        win.close();
+      }).catch(() => {
+        asking = false;
+      });
+      return;
+    }
     if (!win) return;
     settings.maximized = win.isMaximized();
     settings.bounds = win.getNormalBounds();
     saveSettings(settings);
   });
+  win.on("unresponsive", () => appLog("window-unresponsive"));
+  win.on("responsive", () => appLog("window-responsive"));
+  wc.on("console-message", (e) => {
+    if (e.level === "error") appLog("page-error", { message: e.message, source: `${e.sourceId}:${e.lineNumber}` });
+  });
   win.on("closed", () => {
+    banner?.destroy();
+    banner = null;
     win = null;
     for (const w of BrowserWindow.getAllWindows()) if (!w.isDestroyed()) w.destroy();
   });
   void win.loadURL(studioUrl()).catch(() => void 0);
+  mountUpdateNotice();
+}
+/** The download / restart notice. Owned by Studio's window, so it follows it and closes with it. */
+function mountUpdateNotice() {
+  banner?.destroy();
+  banner = null;
+  if (!updates || !win || win.isDestroyed()) return;
+  banner = new UpdateBanner(win, {
+    preload: path.join(DIST, "update-preload.cjs"),
+    page: PAGE("update.html"),
+    previews: () => engine?.previewRects() ?? [],
+    onRestart: () => void updates?.restartNow(),
+    onLater: () => {
+      updates?.later();
+      if (win && !win.isDestroyed()) win.focus();
+    },
+  });
+  banner.render(updates.banner());
 }
 function useStudio(url) {
   settings.studioUrl = url;
@@ -539,15 +771,20 @@ app.whenReady().then(() => {
       updater: autoUpdater,
       version: app.getVersion(),
       ask: (w, o) => w && !w.isDestroyed() ? dialog.showMessageBox(w, o) : dialog.showMessageBox(o),
-      windows: () => BrowserWindow.getAllWindows(),
+      // The notice is not one of the windows a restart closes, or "Stay" on the busy dialog would dismiss it.
+      windows: () => BrowserWindow.getAllWindows().filter((w) => w !== banner?.window),
       main: () => win,
-      changed: () => buildMenu(),
+      changed: () => {
+        buildMenu();
+        banner?.render(updates?.banner() ?? null);
+      },
       beforeInstall: engineGone
     });
     updates.start();
   }
   buildMenu();
   createWindow();
+  startEngineEarly();
   app.on("activate", () => {
     if (!win) createWindow();
   });
@@ -561,7 +798,33 @@ const ENGINE_QUIT_MS = 4000;
 /** The engine gone, or 2 s past its kill: quitting never hangs on it. */
 const engineGone = () => engine?.proc ? Promise.race([engine.stop(ENGINE_QUIT_MS), new Promise((r) => setTimeout(r, ENGINE_QUIT_MS + 2000))]) : Promise.resolve();
 let engineDown = false;
+app.on("child-process-gone", (_e, d) => appLog("process-gone", { type: d.type, reason: d.reason, exitCode: d.exitCode, name: d.name }));
+// Quit from the menu, Cmd/Ctrl+Q, or app.quit() (a tray Quit included) arrives here. While live, ask the same
+// question as the window's close button. Shutdown and logoff do not emit before-quit; session-end allows those.
 app.on("before-quit", (e) => {
+  appLog("before-quit", { engineDown });
+  if (!sessionEnding && closeDecision({ live: !!engine?.streaming, confirmed: closeOk, restarting: !!updates?.restarting }) === "ask") {
+    e.preventDefault();
+    if (asking) return;
+    asking = true;
+    const parent = win && !win.isDestroyed() ? win : null;
+    if (parent?.isMinimized()) parent.restore();
+    parent?.focus();
+    const pending = parent ? dialog.showMessageBox(parent, LIVE_CLOSE_DIALOG) : dialog.showMessageBox(LIVE_CLOSE_DIALOG);
+    void pending.then(({ response }) => {
+      asking = false;
+      const answer = closeConfirmed(response) ? "end" : "keep";
+      appLog("live-close-dialog", { answer, via: "quit" });
+      if (answer !== "end") return;
+      closeOk = true;
+      app.quit();
+    }).catch(() => {
+      asking = false;
+    });
+    return;
+  }
+  // Quitting for real now: the TikTok output window closes without asking (its X still asks).
+  output.letClose();
   if (engineDown || !engine?.proc) return;
   e.preventDefault();
   engineDown = true;
@@ -573,6 +836,7 @@ app.on("will-quit", () => {
   overlayFeed?.stop();
 });
 app.on("window-all-closed", () => {
+  appLog("all-windows-closed", { restarting: !!updates?.restarting });
   if (updates?.restarting) return updates.install();
   if (process.platform !== "darwin") app.quit();
 });

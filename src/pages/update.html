@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'" />
+    <title>WhosLive Studio</title>
+    <link rel="stylesheet" href="update.css" />
+  </head>
+  <body>
+    <div id="bar" role="status" aria-live="polite">
+      <span id="text"></span>
+      <span id="warning" hidden></span>
+      <button id="restart" type="button" class="main" hidden>Restart now</button>
+      <button id="later" type="button" hidden>Later</button>
+    </div>
+    <script src="update.js"></script>
+  </body>
+</html>
