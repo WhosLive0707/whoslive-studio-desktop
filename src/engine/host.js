@@ -1397,9 +1397,11 @@ function recordingsDir() {
 }
 
 const recSeconds = (rec) => Math.max(0, Math.round((Date.now() - rec.startedAt) / 1000));
+/** The file OBS last wrote, as a normal path: OBS can give "C:/Users/.../x.mp4", and Studio and the app get the system's form. */
 function lastFileOf(o) {
   try {
-    return String(o?.lastFile?.() ?? "");
+    const f = String(o?.lastFile?.() ?? "");
+    return f ? path.normalize(f) : "";
   } catch {
     return "";
   }
