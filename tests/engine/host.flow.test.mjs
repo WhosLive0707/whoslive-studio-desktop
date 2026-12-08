@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
-import { mkdtempSync, readFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -188,6 +188,8 @@ test("Studio drives OBS: scene, devices, mixer, preview, then a stream that reac
   assert.deepEqual(await h.call("preview", { show: true, hwnd: new Uint8Array(8), rect: { x: 10, y: 20, width: 960, height: 540 } }), { shown: true });
   assert.ok(h.osnLog().some((e) => e[0] === "resize" && e[2] === 960 && e[3] === 540));
   assert.ok(h.osnLog().some((e) => e[0] === "display" && e[1] === "wl-preview" && e[3] === false), "the preview is drawn on top of the page");
+  // OBS draws the selection box just outside the layer: the main preview keeps room for it on all four sides.
+  assert.deepEqual(h.osnLog().find((e) => e[0] === "padding" && e[1] === "wl-preview"), ["padding", "wl-preview", 2]);
 
   const relay = await startRelay();
   t.after(() => relay.wss.close());
@@ -261,6 +263,7 @@ test("the vertical picture: its own canvas and layers, the main picture's copies
   const vDisplay = log.find((e) => e[0] === "display" && e[1] === "wl-preview-vertical");
   assert.ok(vDisplay, "the vertical preview display was made");
   assert.equal(vDisplay[3], false, "the vertical preview is drawn on top of the page too");
+  assert.deepEqual(log.find((e) => e[0] === "padding" && e[1] === "wl-preview-vertical"), ["padding", "wl-preview-vertical", 0], "no box drawn there, so no room");
   assert.ok(vDisplay[2] !== null && vDisplay[2] !== mainVid && vDisplay[2] !== 1, "it draws the vertical canvas");
   assert.ok(log.some((e) => e[0] === "resize" && e[1] === "wl-preview-vertical" && e[2] === 270 && e[3] === 480));
   // Moving the tile moves it; hiding it parks it off screen; the main preview is a separate display.
@@ -333,6 +336,61 @@ test("the vertical picture: its own canvas and layers, the main picture's copies
   await h.call("setVerticalScene", vscene);
   log = h.osnLog();
   assert.equal(log.filter((e) => e[0] === "display" && e[1] === "wl-preview-vertical").length, 2);
+});
+
+test("the output window for TikTok LIVE Studio: the vertical picture in its own display, kept while it's open, then gone", { skip }, async (t) => {
+  const h = startHost();
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  await h.call("setScene", scene());
+  await h.call("preview", { show: true, hwnd: new Uint8Array(8), rect: { x: 0, y: 0, width: 960, height: 540 } });
+  const vscene = {
+    canvas: { width: 1080, height: 1920, fps: 30 },
+    sources: [{ id: "wl-program", kind: "program" }],
+    layers: [{ id: "V-main", source: "wl-program", x: 0, y: 656, w: 1080, h: 608, fit: "contain" }],
+  };
+  const win = { show: true, hwnd: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]), rect: { x: 0, y: 0, width: 540, height: 960 } };
+  const displays = () => h.osnLog().filter((e) => e[0] === "display" && e[1] === "wl-output-vertical");
+  const canvasesGone = () => h.osnLog().filter((e) => e[0] === "video-destroy").length;
+  // Opened before Studio sent a vertical picture: it waits for the canvas, then shows it.
+  assert.deepEqual(await h.call("outputWindow", win), { shown: false, waiting: true });
+  assert.equal(displays().length, 0);
+  assert.deepEqual(await h.call("setVerticalScene", vscene), { changed: true });
+  let log = h.osnLog();
+  const mainVid = log.find((e) => e[0] === "display" && e[1] === "wl-preview")?.[2];
+  const out = displays()[0];
+  assert.ok(out, "the output window's display was made");
+  assert.deepEqual(log.find((e) => e[0] === "padding" && e[1] === "wl-output-vertical"), ["padding", "wl-output-vertical", 0], "TikTok gets the whole picture, edge to edge");
+  assert.ok(out[2] !== null && out[2] !== mainVid, "it draws the vertical canvas, not the main one");
+  assert.ok(log.some((e) => e[0] === "resize" && e[1] === "wl-output-vertical" && e[2] === 540 && e[3] === 960));
+  // Resizing the window resizes the picture in it.
+  assert.deepEqual(await h.call("outputWindow", { ...win, rect: { x: 0, y: 0, width: 720, height: 1280 } }), { shown: true });
+  assert.ok(h.osnLog().some((e) => e[0] === "resize" && e[1] === "wl-output-vertical" && e[2] === 720 && e[3] === 1280));
+  assert.equal(displays().length, 1, "the same display, not a new one");
+  // Studio takes the vertical picture away (the 9:16 tile closes, a stream ends): it stays for the output window.
+  const before = canvasesGone();
+  assert.deepEqual(await h.call("setVerticalScene", { off: true }), { changed: false, kept: "output" });
+  assert.equal(canvasesGone(), before);
+  assert.ok(!h.osnLog().some((e) => e[0] === "display-destroy" && e[1] === "wl-output-vertical"));
+  // The window closes: its display goes, then the vertical picture Studio took away.
+  assert.deepEqual(await h.call("outputWindow", { show: false }), { shown: false });
+  log = h.osnLog();
+  const dGone = log.findIndex((e) => e[0] === "display-destroy" && e[1] === "wl-output-vertical");
+  const vGone = log.findLastIndex((e) => e[0] === "video-destroy");
+  assert.ok(dGone >= 0 && vGone > dGone, "the display goes, then its canvas");
+  // Opened again on another window: a new display once Studio sends the vertical picture again.
+  assert.deepEqual(await h.call("outputWindow", { ...win, hwnd: new Uint8Array([9, 9, 9, 9, 9, 9, 9, 9]) }), { shown: false, waiting: true });
+  await h.call("setVerticalScene", vscene);
+  assert.equal(displays().length, 2);
+  // Taken away and then wanted again while it's open: the picture Studio wants stays after the window closes.
+  await h.call("setVerticalScene", { off: true });
+  await h.call("setVerticalScene", vscene);
+  const kept = canvasesGone();
+  await h.call("outputWindow", { show: false });
+  assert.equal(canvasesGone(), kept);
+  // The main preview was never touched.
+  assert.ok(!h.osnLog().some((e) => e[0] === "display-destroy" && e[1] === "wl-preview"));
 });
 
 test("scene switches reuse a camera, and release game capture and browser pages instead of parking them", { skip }, async (t) => {
@@ -534,4 +592,137 @@ test("an overlay is not sampled faster than the stream, and an idle page still d
   assert.equal(h.osnLog().filter((e) => e[0] === "update" && e[1] === "wl-ov").at(-1)[2].fps, 2);
   assert.deepEqual(await h.call("setOverlayPace", { page: "m0", fps: 60 }), { ok: true, updated: 1 });
   assert.equal(h.osnLog().filter((e) => e[0] === "update" && e[1] === "wl-ov").at(-1)[2].fps, 30);
+});
+
+/** An engine folder as the app ships it: OBS (the stand-in) with obs-browser and CEF's files in OBS's plugin folder. */
+function laterEngine({ parkedOnly = false } = {}) {
+  const dir = mkdtempSync(path.join(tmpdir(), "wl-osn-"));
+  writeFileSync(path.join(dir, "index.js"), `module.exports = require(${JSON.stringify(path.join(mock, "index.js"))});\n`);
+  const folder = path.join(dir, "obs-plugins", "64bit");
+  mkdirSync(folder, { recursive: true });
+  mkdirSync(path.join(dir, "data", "obs-plugins", "obs-browser"), { recursive: true });
+  writeFileSync(path.join(folder, parkedOnly ? "obs-browser.dll.wait" : "obs-browser.dll"), "MZ");
+  for (const f of ["libcef.dll", "obs-browser-page.exe", "chrome_elf.dll", "libEGL.dll", "icudtl.dat", "resources.pak", "win-capture.dll"]) writeFileSync(path.join(folder, f), "MZ");
+  return { dir, dll: path.join(folder, "obs-browser.dll") };
+}
+
+const camAndOverlay = (overlays = ["ov"]) => ({
+  canvas: { width: 1920, height: 1080, fps: 30 },
+  sources: [{ id: "cam", kind: "camera", device: "Cam Link 4K:\\\\?\\usb#1" }, ...overlays.map((id) => ({ id, kind: "overlay", url: `http://127.0.0.1:9/overlay.html?plane=0&fps=30&o=${id}`, fps: 30 }))],
+  layers: [{ id: "L-cam", source: "cam", x: 0, y: 0, w: 1920, h: 1080 }, ...overlays.map((id) => ({ id: `L-${id}`, source: id, x: 0, y: 0, w: 1920, h: 1080 }))],
+});
+
+async function startLater(env = {}, opts = {}) {
+  const eng = laterEngine(opts);
+  const h = startHost(env);
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: eng.dir, appData: tmpdir(), version: "test" });
+  return Object.assign(h, { eng });
+}
+
+test("OBS starts without its browser source: the setup comes up at once, the overlay joins once it has loaded", { skip }, async (t) => {
+  const h = await startLater();
+  t.after(() => h.child.kill());
+  // OBS started without it (it was parked under another name), and it's back under its own name right after.
+  assert.deepEqual(h.osnLog().find((e) => e[0] === "init-browser"), ["init-browser", false]);
+  assert.ok(existsSync(h.eng.dll), "obs-browser.dll is back where Chromium's helper processes load it");
+  assert.ok(!existsSync(h.eng.dll + ".wait"));
+  // CEF's program files were looked at (opened once) while OBS started.
+  const files = await h.until(() => h.events.find((e) => e.event === "startup" && e.data.step === "overlay-files"));
+  assert.equal(files.data.files, 4);
+  assert.ok(!h.osnLog().some((e) => e[0] === "module-open"), "nothing loads before Studio wants an overlay");
+
+  assert.deepEqual(await h.call("setScene", camAndOverlay()), { changed: true, sizes: {} });
+  // The camera is up right away. The overlay waits for the browser source, and that isn't a failure.
+  let log = h.osnLog();
+  assert.ok(log.some((e) => e[0] === "input" && e[2] === "wl-cam"));
+  assert.ok(!log.some((e) => e[0] === "input" && e[2] === "wl-ov"));
+  assert.ok(!h.events.some((e) => e.event === "source-error"));
+  // Studio's preview, right after its scene, goes before the load (which holds OBS).
+  assert.deepEqual(await h.call("preview", { show: true, hwnd: new Uint8Array(8), rect: { x: 0, y: 0, width: 960, height: 540 } }), { shown: true });
+  const open = await h.until(() => h.osnLog().find((e) => e[0] === "module-open"), 5000, "the browser source loads");
+  log = h.osnLog();
+  assert.ok(log.findIndex((e) => e[0] === "display" && e[1] === "wl-preview") < log.indexOf(log.find((e) => e[0] === "module-open")));
+  // From OBS's plugin folder, with forward slashes (so OBS names it "obs-browser", as when it loads it itself), and its data.
+  assert.match(open[1], /\/obs-plugins\/64bit\/obs-browser\.dll$/);
+  assert.doesNotMatch(open[1], /\\/);
+  assert.match(open[2], /\/data\/obs-plugins\/obs-browser$/);
+  // Then the overlay is made and goes on top of the camera, in the stream's picture.
+  await h.until(() => h.osnLog().some((e) => e[0] === "add-item" && e[1] === "wl-ov"));
+  log = h.osnLog();
+  const adds = log.filter((e) => e[0] === "add-item" && e[2] === "wl-program").map((e) => e[1]);
+  assert.deepEqual(adds, ["wl-cam", "wl-ov"]);
+  assert.equal(log.find((e) => e[0] === "input" && e[2] === "wl-ov")[1], "browser_source");
+  const ready = h.events.find((e) => e.event === "startup" && e.data.step === "overlay-engine");
+  assert.equal(ready.data.ok, true);
+  assert.ok(ready.data.waited >= 700, `waited for a quiet moment (${ready.data.waited} ms)`);
+  // The app was told OBS was busy loading it, and when it was free again.
+  const busy = h.events.findIndex((e) => e.event === "busy");
+  assert.ok(busy >= 0 && h.events.findIndex((e) => e.event === "idle") > busy);
+  const d = await h.call("describe", {});
+  assert.deepEqual(d.main.map((x) => x.layer), ["L-cam", "L-ov"]);
+  assert.equal(d.browser.later, true);
+  assert.equal(d.browser.ok, true);
+  // Loaded once: another overlay is made with its scene, and the browser source never loads again.
+  await h.call("setScene", camAndOverlay(["ov", "ov2"]));
+  assert.ok(h.osnLog().some((e) => e[0] === "input" && e[2] === "wl-ov2"));
+  assert.equal(h.osnLog().filter((e) => e[0] === "module-open").length, 1);
+  // Every page's Chromium helper processes found obs-browser.dll where they load it from.
+  assert.ok(!h.osnLog().some((e) => e[0] === "cef-child-failed"));
+});
+
+test("a start that ended while obs-browser was parked puts it back, and the next start works as usual", { skip }, async (t) => {
+  const h = await startLater({}, { parkedOnly: true });
+  t.after(() => h.child.kill());
+  assert.deepEqual(h.osnLog().find((e) => e[0] === "init-browser"), ["init-browser", false]);
+  assert.ok(existsSync(h.eng.dll));
+  assert.ok(!existsSync(h.eng.dll + ".wait"));
+  await h.call("setScene", camAndOverlay());
+  await h.until(() => h.osnLog().some((e) => e[0] === "add-item" && e[1] === "wl-ov"), 5000, "the overlay joins");
+  assert.ok(!h.osnLog().some((e) => e[0] === "cef-child-failed"));
+});
+
+test("a slow first load holds OBS: the app hears busy and idle, and a call sent meanwhile is answered after", { skip }, async (t) => {
+  const h = await startLater({ MOCK_BROWSER_LOAD_MS: "1500" });
+  t.after(() => h.child.kill());
+  await h.call("setScene", camAndOverlay());
+  await h.until(() => h.events.find((e) => e.event === "busy"), 5000);
+  const t0 = Date.now();
+  assert.deepEqual(await h.call("setAudio", { cam: { volume: 0.5 } }), { ok: true });
+  assert.ok(h.events.some((e) => e.event === "idle"), "answered once OBS was free");
+  assert.ok(Date.now() - t0 >= 500, "it waited for the load");
+  await h.until(() => h.osnLog().some((e) => e[0] === "add-item" && e[1] === "wl-ov"));
+});
+
+test("an overlay in the vertical picture joins it too, and one Studio dropped before the load is never made", { skip }, async (t) => {
+  const h = await startLater();
+  t.after(() => h.child.kill());
+  await h.call("setScene", camAndOverlay(["gone"]));
+  // Dropped before the browser source loaded: nothing to load for.
+  await h.call("setScene", camAndOverlay([]));
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.ok(!h.osnLog().some((e) => e[0] === "module-open"));
+  await h.call("setVerticalScene", {
+    canvas: { width: 1080, height: 1920, fps: 30 },
+    sources: [{ id: "wl-program", kind: "program" }, { id: "vov", kind: "overlay", url: "http://127.0.0.1:9/overlay.html?plane=1&fps=30", fps: 30 }],
+    layers: [
+      { id: "V-main", source: "wl-program", x: 0, y: 656, w: 1080, h: 608, fit: "contain" },
+      { id: "V-ov", source: "vov", x: 0, y: 0, w: 1080, h: 1920 },
+    ],
+  });
+  await h.until(() => h.osnLog().some((e) => e[0] === "add-item" && e[1] === "wl-vov" && e[2] === "wl-vertical"), 5000, "the vertical overlay joins");
+  const d = await h.call("describe", {});
+  assert.deepEqual(d.vertical.map((x) => x.layer), ["V-main", "V-ov"]);
+  assert.ok(!h.osnLog().some((e) => e[0] === "input" && e[2] === "wl-gone"));
+});
+
+test("when Windows blocks the browser source, its overlays say they couldn't start, as before", { skip }, async (t) => {
+  const h = await startLater({ MOCK_BROWSER_FAIL: "1" });
+  t.after(() => h.child.kill());
+  await h.call("setScene", camAndOverlay());
+  const err = await h.until(() => h.events.find((e) => e.event === "source-error"), 5000);
+  assert.deepEqual(err.data, { id: "ov", kind: "overlay", message: "This source couldn't start in the engine." });
+  assert.equal(h.events.find((e) => e.event === "startup" && e.data.step === "overlay-engine").data.ok, false);
+  // The rest of the setup is untouched.
+  assert.ok(h.osnLog().some((e) => e[0] === "add-item" && e[1] === "wl-cam"));
 });

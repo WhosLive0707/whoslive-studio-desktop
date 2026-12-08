@@ -39,11 +39,16 @@ app.whenReady().then(async () => {
     await win.loadURL("about:blank");
     const events = [];
     const engineErrors = [];
+    const startup = [];
     const client = new EngineClient({
       version: "smoke",
       log: (s, l, m) => {
         if (l === "error") engineErrors.push(`${s}: ${m}`);
         console.log(`engine ${l} ${s}: ${m}`);
+      },
+      onStartup: (s) => {
+        startup.push(s);
+        step(`startup: ${JSON.stringify(s)}`);
       },
     });
     client.setOwner(win.webContents);
@@ -82,6 +87,14 @@ app.whenReady().then(async () => {
     await client.call("setScene", { canvas: { width: 1920, height: 1080, fps: 30 }, sources, layers });
     await client.call("preview", client.previewArgs(win.webContents, { rect: { x: 0, y: 0, width: 960, height: 540 }, show: true }));
     step("scene and preview up");
+    // OBS started without its browser source (parked while it started, src/engine/browserEngine.js); the engine loads
+    // it now that the scene wants the overlay. The overlay pixel check below proves its page draws in the stream.
+    if ((await client.post("describe", {})).browser?.later) {
+      for (let i = 0; i < 300 && !startup.some((s) => s.step === "overlay-engine"); i++) await new Promise((r) => setTimeout(r, 100));
+      const ready = startup.find((s) => s.step === "overlay-engine");
+      if (!ready?.ok) return fail(`OBS's browser source didn't load: ${JSON.stringify(ready ?? null)}`);
+      step(`browser source loaded ${ready.waited} ms after the scene asked for it (its load ${ready.ms} ms, its files ${ready.filesMs} ms)`);
+    }
     // The overlay page's browser starts with the scene; give it a moment before the stream starts.
     await new Promise((r) => setTimeout(r, 3000));
 
