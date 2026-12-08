@@ -16,9 +16,18 @@ const ID = /^[A-Za-z0-9_-]{1,64}$/;
 const httpUrl = (u) => /^https:\/\/[^\s]+$/i.test(u) || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(u);
 const winPath = (p) => /^[A-Za-z]:\\[^<>"|?*]+$/.test(p) || /^\\\\[^<>"|?*]+$/.test(p);
 
-/** OBS chroma key (0xRRGGBB) and mask, on a camera, image or video file. A bad value is left off, the source still loads. */
+/** OBS's mask filter takes its mask from the image's alpha with this effect (its "type" is the effect's file name). */
+export const MASK_ALPHA = "mask_alpha_filter.effect";
+
+/** The kinds a chroma key or mask goes on. */
+const EFFECT_KINDS = new Set(["camera", "image", "media"]);
+
+/**
+ * OBS chroma key (0xRRGGBB) and a mask file, on a camera, image or video file. A bad value is left off, the source
+ * still loads. A circle isn't one of these: it's drawn per layer (circleLayer.js), see toInput's `circle`.
+ */
 function effectFilters(src) {
-  if (src.kind !== "camera" && src.kind !== "image" && src.kind !== "media") return undefined;
+  if (!EFFECT_KINDS.has(src.kind)) return undefined;
   const filters = [];
   const c = src.chroma;
   if (c && typeof c === "object") {
@@ -31,9 +40,8 @@ function effectFilters(src) {
       });
     }
   }
-  if (src.mask === "circle") filters.push({ name: "mask", obsId: "mask_filter", shape: "circle", settings: { type: 0, stretch: true } });
-  else if (src.mask && typeof src.mask === "object" && winPath(str(src.mask.file, 1024))) {
-    filters.push({ name: "mask", obsId: "mask_filter", settings: { type: 0, stretch: bool(src.mask.stretch, true), image: str(src.mask.file, 1024) } });
+  if (src.mask && typeof src.mask === "object" && winPath(str(src.mask.file, 1024))) {
+    filters.push({ name: "mask", obsId: "mask_filter", settings: { type: MASK_ALPHA, stretch: bool(src.mask.stretch, true), image_path: str(src.mask.file, 1024) } });
   }
   return filters.length ? filters : undefined;
 }
@@ -75,7 +83,10 @@ export function toInput(src, canvas = { width: 1920, height: 1080 }) {
   const obsId = KINDS[kind];
   if (!obsId) return null;
   const filters = effectFilters({ ...src, kind });
-  const s = (settings) => ({ id, kind, obsId, settings, ...(kind === "camera" ? { audio: bool(src.audio, false) } : {}), ...(filters ? { filters } : {}) });
+  // `circle`: this picture draws every layer of this source round (Studio only sends it when they all are). It's the
+  // picture's, not the OBS source's: the other picture can show the same camera as a rectangle.
+  const circle = src.mask === "circle" && EFFECT_KINDS.has(kind);
+  const s = (settings) => ({ id, kind, obsId, settings, ...(kind === "camera" ? { audio: bool(src.audio, false) } : {}), ...(filters ? { filters } : {}), ...(circle ? { circle: true } : {}) });
   switch (kind) {
     case "display": {
       const monitor = str(src.monitor);

@@ -543,7 +543,7 @@ test("an idle overlay page is sampled slower, and a scene update does not put it
   assert.equal(h.osnLog().filter((e) => e[0] === "update" && e[1] === "wl-ov").at(-1)[2].fps, 30);
 });
 
-test("a camera chroma key and a circle mask become OBS filters", { skip }, async (t) => {
+test("a camera chroma key is an OBS filter on the camera; a circle is drawn per layer with OBS's alpha mask", { skip }, async (t) => {
   const h = startHost();
   t.after(() => h.child.kill());
   await h.until(() => h.events.find((e) => e.event === "hello"));
@@ -553,12 +553,80 @@ test("a camera chroma key and a circle mask become OBS filters", { skip }, async
     sources: [{ id: "cam", kind: "camera", device: "Cam Link 4K:\\\\?\\usb#1", chroma: { color: "#00ff00" }, mask: "circle" }],
     layers: [{ id: "L-cam", source: "cam", x: 0, y: 0, w: 640, h: 360 }],
   });
-  const added = h.osnLog().filter((e) => e[0] === "filter-add" && String(e[1]).startsWith("wl-cam-"));
-  assert.equal(added.length, 2);
-  assert.equal(added.find((e) => e[2] === "chroma_key_filter_v2")[3].key_color, 0x00ff00);
-  const mask = added.find((e) => e[2] === "mask_filter");
-  assert.equal(mask[3].type, 0);
-  assert.match(mask[3].image, /circle\.png$/);
+  const log = h.osnLog();
+  const added = log.filter((e) => e[0] === "filter-add" && String(e[1]).startsWith("wl-cam-"));
+  assert.equal(added.length, 1, "only the chroma key goes on the camera itself");
+  assert.equal(added[0][2], "chroma_key_filter_v2");
+  assert.equal(added[0][3].key_color, 0x00ff00);
+  // The round layer is its own nested scene in the picture, with the mask OBS reads: the effect's file name as "type"
+  // and the circle as "image_path".
+  assert.ok(log.some((e) => e[0] === "scene" && e[1] === "wl-circle-m-L-cam" && e[2] === true));
+  assert.ok(log.some((e) => e[0] === "add-item" && e[1] === "wl-circle-m-L-cam" && e[2] === "wl-program"));
+  assert.ok(log.some((e) => e[0] === "add-item" && e[1] === "wl-cam" && e[2] === "wl-circle-m-L-cam"));
+  assert.ok(!log.some((e) => e[0] === "add-item" && e[1] === "wl-cam" && e[2] === "wl-program"), "not straight on the canvas");
+  const mask = log.find((e) => e[0] === "filter-add" && e[1] === "wl-circle-m-L-cam-mask");
+  assert.equal(mask[2], "mask_filter");
+  assert.equal(mask[3].type, "mask_alpha_filter.effect");
+  assert.equal(mask[3].stretch, true);
+  // A 16:9 box: the pill Studio draws there (both ends round), not a squashed circle.
+  assert.match(mask[3].image_path, /round-1\.78\.png$/);
+  assert.ok(existsSync(mask[3].image_path), "the mask image is written");
+  // The nested item sits at the box, scaled down from the canvas; the camera fills the nested scene.
+  const outer = await h.until(() => h.osnLog().filter((e) => e[0] === "transform" && e[1] === "wl-circle-m-L-cam").at(-1));
+  assert.deepEqual(outer[2].position, { x: 0, y: 0 });
+  assert.deepEqual(outer[2].scale, { x: 640 / 1920, y: 360 / 1080 });
+  assert.deepEqual(outer[2].crop, { left: 0, top: 0, right: 0, bottom: 0 });
+  const inner = await h.until(() => h.osnLog().filter((e) => e[0] === "transform" && e[1] === "wl-cam" && e[2].visible).at(-1));
+  assert.deepEqual(inner[2].bounds, { x: 1920, y: 1080 });
+  // No longer round: the camera goes straight on the canvas and the nested scene goes.
+  await h.call("setScene", {
+    canvas: { width: 1920, height: 1080, fps: 60 },
+    sources: [{ id: "cam", kind: "camera", device: "Cam Link 4K:\\\\?\\usb#1", chroma: { color: "#00ff00" } }],
+    layers: [{ id: "L-cam", source: "cam", x: 0, y: 0, w: 640, h: 360 }],
+  });
+  const after = h.osnLog();
+  assert.ok(after.some((e) => e[0] === "remove-item" && e[1] === "wl-circle-m-L-cam" && e[2] === "wl-program"));
+  assert.ok(after.some((e) => e[0] === "add-item" && e[1] === "wl-cam" && e[2] === "wl-program"));
+  assert.ok(after.some((e) => e[0] === "filter-release" && e[1] === "wl-circle-m-L-cam-mask"));
+  assert.equal(after.filter((e) => e[0] === "input" && e[1] === "dshow_input").length, 1, "the camera itself was never recreated");
+});
+
+test("a camera that's a rectangle in the main picture and a bubble in the vertical one", { skip }, async (t) => {
+  const h = startHost();
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  const cam = { id: "cam", kind: "camera", device: "Cam Link 4K:\\\\?\\usb#1" };
+  await h.call("setScene", { canvas: { width: 1920, height: 1080, fps: 60 }, sources: [cam], layers: [{ id: "L-cam", source: "cam", x: 1500, y: 700, w: 400, h: 225, fit: "cover" }] });
+  await h.call("setVerticalScene", {
+    canvas: { width: 1080, height: 1920, fps: 30 },
+    sources: [{ ...cam, mask: "circle" }],
+    layers: [{ id: "V-cam", source: "cam", x: 340, y: 1300, w: 400, h: 400, fit: "cover" }],
+  });
+  const log = h.osnLog();
+  // One camera, a rectangle on the main canvas and, in the vertical picture, a nested scene with the alpha mask.
+  assert.equal(log.filter((e) => e[0] === "input" && e[1] === "dshow_input").length, 1);
+  assert.ok(log.some((e) => e[0] === "add-item" && e[1] === "wl-cam" && e[2] === "wl-program"));
+  assert.ok(log.some((e) => e[0] === "add-item" && e[1] === "wl-circle-v-V-cam" && e[2] === "wl-vertical"));
+  assert.ok(log.some((e) => e[0] === "add-item" && e[1] === "wl-cam" && e[2] === "wl-circle-v-V-cam"));
+  assert.ok(!log.some((e) => e[0] === "filter-add" && String(e[1]).startsWith("wl-cam-")), "no mask on the camera itself");
+  const vmask = log.find((e) => e[0] === "filter-add" && e[1] === "wl-circle-v-V-cam-mask")?.[3];
+  assert.equal(vmask.type, "mask_alpha_filter.effect");
+  assert.match(vmask.image_path, /round-1\.00\.png$/, "a square box: a circle");
+  assert.ok(!log.some((e) => e[0] === "scene" && e[1] === "wl-circle-m-L-cam"), "the main picture's layer isn't round");
+  // The bubble: at its box, scaled down from the vertical canvas; the camera's middle square fills the nested scene.
+  const outer = await h.until(() => h.osnLog().filter((e) => e[0] === "transform" && e[1] === "wl-circle-v-V-cam").at(-1));
+  assert.deepEqual(outer[2].position, { x: 340, y: 1300 });
+  assert.deepEqual(outer[2].scale, { x: 400 / 1080, y: 400 / 1920 });
+  const inner = await h.until(() => h.osnLog().filter((e) => e[0] === "transform" && e[1] === "wl-cam" && e[2].bounds?.x === 1080 && e[2].bounds?.y === 1920).at(-1));
+  // The stand-in camera is 1280x720: cover in a square cuts 280 off each side.
+  assert.deepEqual(inner[2].crop, { left: 280, top: 0, right: 280, bottom: 0 });
+  assert.deepEqual(inner[2].position, { x: 0, y: 0 });
+  // The vertical picture goes: its bubble and nested scene go, the main picture's camera stays.
+  await h.call("setVerticalScene", null);
+  const after = h.osnLog();
+  assert.ok(after.some((e) => e[0] === "filter-release" && e[1] === "wl-circle-v-V-cam-mask"));
+  assert.ok(!after.some((e) => e[0] === "remove-item" && e[1] === "wl-cam" && e[2] === "wl-program"));
 });
 
 test("a refused process priority does not stop the engine", { skip }, async (t) => {
