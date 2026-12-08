@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { changedSettings, toInput } from "../../src/engine/sources.js";
+import { MASK_ALPHA, changedSettings, toInput } from "../../src/engine/sources.js";
 
 test("screen, window and game capture use OBS's capture sources (Windows Graphics Capture, game hook)", () => {
   const d = toInput({ id: "s1", kind: "display", monitor: "\\\\?\\DISPLAY#GSM5B7F" });
@@ -57,16 +57,21 @@ test("files must be real Windows paths; bad ids and unknown kinds are refused", 
   assert.equal(toInput({ id: "x", kind: "vlc_source" }), null);
 });
 
-test("chroma key and a circle mask are filters on a camera, image or video, and a bad key is ignored", () => {
+test("chroma key and a mask file are filters on a camera, image or video; a circle is the picture's, not a filter", () => {
   const c = toInput({ id: "cam", kind: "camera", device: "x", chroma: { color: "#00ff00", similarity: 500 }, mask: "circle" });
-  assert.equal(c.filters.length, 2);
+  assert.equal(c.filters.length, 1);
   assert.equal(c.filters[0].obsId, "chroma_key_filter_v2");
   assert.equal(c.filters[0].settings.key_color, 0x00ff00);
   assert.equal(c.filters[0].settings.similarity, 500);
-  assert.equal(c.filters[1].shape, "circle");
+  // Drawn per layer (circleLayer.js): the other picture can show the same camera as a rectangle.
+  assert.equal(c.circle, true);
+  assert.equal(toInput({ id: "cam", kind: "camera", device: "x" }).circle, undefined);
+  assert.equal(toInput({ id: "g", kind: "game", mask: "circle" }).circle, undefined);
   assert.equal(toInput({ id: "cam", kind: "camera", device: "x", chroma: { color: "green" } }).filters, undefined);
+  // OBS's mask filter reads "image_path", and "type" is the effect's file name (alpha: the image's transparency).
   const img = toInput({ id: "i", kind: "image", file: "C:\\Users\\me\\logo.gif", mask: { file: "C:\\Users\\me\\mask.png" } });
-  assert.equal(img.filters[0].settings.image, "C:\\Users\\me\\mask.png");
+  assert.deepEqual(img.filters[0].settings, { type: MASK_ALPHA, stretch: true, image_path: "C:\\Users\\me\\mask.png" });
+  assert.equal(MASK_ALPHA, "mask_alpha_filter.effect");
   assert.equal(toInput({ id: "g", kind: "game", chroma: { color: "#00ff00" } }).filters, undefined);
 });
 

@@ -230,14 +230,14 @@ A larger file has to use `file`. Phone cameras and live effect cams have no file
 
 ### `chromaKey` and `circleMask`
 
-On a `camera`, `image` or `media` source. The filter applies to the whole source, so send it only when every visible layer of that source wants the same key or mask. Flip and scale-to-sound are already native layer fields; a camera that only flips or scales does not need an overlay plane.
+On a `camera`, `image` or `media` source. A chroma key or a mask file applies to the whole source, so send it only when every visible layer of that source wants the same key or mask. Flip and scale-to-sound are already native layer fields; a camera that only flips or scales does not need an overlay plane.
 
 ```js
 chroma: { color: "#00ff00", similarity?: 1-1000, smoothness?: 1-1000, spill?: 1-1000 } // defaults 400, 80, 100
 mask: "circle" | { file: "C:\\path\\mask.png" }
 ```
 
-`chroma` is OBS's chroma key. `mask: "circle"` is OBS's alpha mask with a circle the app generates. A bad color is ignored and the source still loads.
+`chroma` is OBS's chroma key. `mask: "circle"` belongs to the picture it's sent in: send it when every visible layer of that source in that picture is round. The app then draws each of those layers through a nested scene of its own with OBS's alpha mask, so the circle sits exactly inside the layer's box after its crop, and the same camera can still be a rectangle in the other picture. `mask: { file }` is OBS's alpha mask on the whole source, with that image's transparency. A bad color is ignored and the source still loads.
 
 ### `maxOverlayPlanes`
 

@@ -11,12 +11,13 @@ import os from "node:os";
 import path from "node:path";
 import { encoderInfo, encoderSettings, pickEncoder } from "./encoders.js";
 import { itemTransform, levelToFactor, sameTransform, smoothFactor } from "./layout.js";
-import { circlePng } from "./maskImage.js";
+import { roundAspect, roundMaskPng } from "./maskImage.js";
 import { materializeSource, winMediaDir } from "./mediaFiles.js";
 import { diffScene, emptyDiff, planScene } from "./scene.js";
 import { CLIP_NAME, CLIP_SECONDS, RECORDING_FORMAT, RECORDING_MUXER, RECORDING_NAME, recordingError, recordingKbps } from "./recording.js";
 import { RelayLink } from "./relay.js";
-import { AUDIO_ONLY } from "./sources.js";
+import { AUDIO_ONLY, MASK_ALPHA } from "./sources.js";
+import { circleInner, circleItem } from "./circleLayer.js";
 import { beginEnginePriority } from "./priority.js";
 import { BROWSER_FILES_MS, BROWSER_SOURCE, browserLoadNow, browserPaths, parkBrowser, unparkBrowser, warmFiles } from "./browserEngine.js";
 import { applyWindowsPriority } from "./winPriority.js";
@@ -60,6 +61,9 @@ const st = {
   vnest: null,
   vitems: new Map(),
   progs: new Map(), // program source id -> { scene, blur, items }
+  // Round layers, each drawn through its own nested scene with OBS's alpha mask (circleLayer.js).
+  // "main:<layer id>" | "vertical:<layer id>" -> { id, scene, mask, items }
+  circles: new Map(),
   outs: new Map(), // "main" | "vertical" -> { streaming, encoder, service, link, info, kbps, url, stopping }
   audioTrack: null,
   recordings: "", // the folder Record and Clip save to (the app's Videos\WhosLive Studio), from init
@@ -97,7 +101,8 @@ const st = {
   priority: { process: null, gpu: null },
   appData: "",
   mediaDir: "",
-  circleMask: "",
+  // Round layers' mask images, by box shape (roundAspect) -> file.
+  masks: new Map(),
   // OBS's browser source, parked while OBS starts (browserEngine.js) and loaded once Studio wants an overlay or a
   // browser page. `later`: this engine loads it on demand; `loaded`: tried (`ok`: and it loaded); `since`: when Studio
   // first asked for one; `warmMs`: how long the antivirus took over its files.
@@ -313,6 +318,7 @@ async function shutdown() {
     for (const ch of st.channels.values()) osn.Global.setOutputSource(ch, null);
     dropVertical();
     for (const { item } of st.items.values()) item.remove();
+    dropCircles("main");
     for (const [id, p] of [...st.parked]) releaseParked(id, p);
     for (const [id, i] of st.inputs) if (!st.progs.has(id)) i.release();
     osn.Global.setOutputSource(0, null);
@@ -402,7 +408,9 @@ const mainCol = () => ({ name: "main", scene: st.scene, video: st.ctx, items: st
 const vCol = () => ({ name: "vertical", scene: st.vscene, video: st.vctx, items: st.vitems });
 /** A program copy: its layers are clipped to `region`, the part of the copy that shows (vertical.js). */
 const progCol = (p, region) => ({ name: "program", scene: p.scene, video: st.vctx, items: p.items, region });
-const allItems = () => [st.items, st.vitems, ...[...st.progs.values()].map((p) => p.items)];
+const allItems = () => [st.items, st.vitems, ...[...st.progs.values()].map((p) => p.items), ...[...st.circles.values()].map((c) => c.items)];
+/** The OBS source a layer's item shows: its own, or for a round layer the nested scene it's drawn through. */
+const inputOf = (l) => (l.circle ? (st.circles.get(l.circle.key)?.scene.source ?? null) : st.inputs.get(l.source));
 
 /** Every input the pictures need: the main scene's, then the vertical one's. */
 function wanted(main, vertical) {
@@ -445,12 +453,15 @@ function syncInputs(before, after) {
 }
 
 /** A collection's layers as `layers` (bottom to top): items added, moved, removed. True when anything changed. */
-function syncLayers(col, layers) {
+function syncLayers(col, wanted) {
   let changed = false;
+  // A picture's round layers go through nested scenes of their own; the ones no longer round go after their items.
+  const round = new Set();
+  const layers = routeCircles(col, wanted, round);
   const want = new Map(layers.map((l) => [l.id, l]));
   for (const [id, it] of [...col.items]) {
     const l = want.get(id);
-    if (!l || l.source !== it.layer.source || st.inputs.get(l.source) !== it.input) {
+    if (!l || l.source !== it.layer.source || inputOf(l) !== it.input) {
       removeItemFrom(col.items, id, col.name === "main");
       changed = true;
     }
@@ -472,7 +483,93 @@ function syncLayers(col, layers) {
     reorder(col, layers.map((l) => l.id));
     changed = true;
   }
+  if (dropCircles(col.name, round)) changed = true;
   return changed;
+}
+
+/**
+ * The main or vertical picture's layers, with each layer of a source that picture wants round (its plan's `circle`)
+ * drawn through its own nested scene (circleLayer.js): the layer then shows that scene. `round` collects their keys.
+ */
+function routeCircles(col, layers, round) {
+  if (col.name !== "main" && col.name !== "vertical") return layers;
+  const plan = col.name === "main" ? st.plan : st.vplan;
+  const canvas = plan?.canvas;
+  if (!canvas) return layers;
+  return layers.map((l) => {
+    if (!plan.inputs.get(l.source)?.circle || !st.inputs.has(l.source)) return l;
+    const key = `${col.name}:${l.id}`;
+    const c = circleScene(col, key, l, canvas);
+    if (!c) return l;
+    round.add(key);
+    // No OBS selection box on it: OBS sizes that box from the nested scene's size between frames, which can be the
+    // other canvas's, so it would come out the wrong shape.
+    return { ...l, source: c.id, selected: false, circle: { key, width: canvas.width, height: canvas.height } };
+  });
+}
+
+/** A round layer's nested scene, made once, with OBS's alpha mask and the layer's picture stretched over it. */
+function circleScene(col, key, layer, canvas) {
+  let c = st.circles.get(key);
+  const aspect = roundAspect(layer.w, layer.h);
+  if (!c) {
+    const id = `circle-${col.name === "main" ? "m" : "v"}-${layer.id}`;
+    let scene = null;
+    try {
+      scene = st.osn.SceneFactory.createPrivate(obsName(id));
+      const mask = st.osn.FilterFactory.create("mask_filter", obsName(`${id}-mask`), { type: MASK_ALPHA, image_path: roundMaskPath(aspect), stretch: true });
+      scene.source.addFilter(mask);
+      c = { id, scene, mask, aspect, items: new Map() };
+      st.circles.set(key, c);
+    } catch (e) {
+      log("source", "error", `circle: ${e?.message ?? e}`);
+      try {
+        scene?.release();
+      } catch {
+        /* gone */
+      }
+      return null;
+    }
+  } else if (c.aspect !== aspect) {
+    // A box that changed shape (a square circle stretched into a pill): its mask follows.
+    try {
+      c.mask.update({ image_path: roundMaskPath(aspect) });
+      c.aspect = aspect;
+    } catch (e) {
+      log("source", "error", `circle mask: ${e?.message ?? e}`);
+    }
+  }
+  // Its one item: the layer's picture over the whole canvas (the canvas is in the layer, so a new size re-lays it).
+  const inner = { ...layer, selected: false, sound: null, opacity: 1, circleIn: { width: canvas.width, height: canvas.height } };
+  syncLayers({ name: "circle", scene: c.scene, video: col.video, items: c.items }, [inner]);
+  return c;
+}
+
+/** The picture's round layers that aren't in `keep` any more: their item, mask and nested scene go. */
+function dropCircles(picture, keep = new Set()) {
+  let dropped = false;
+  for (const [key, c] of [...st.circles]) {
+    if (!key.startsWith(`${picture}:`) || keep.has(key)) continue;
+    for (const [lid] of [...c.items]) removeItemFrom(c.items, lid);
+    try {
+      c.scene.source.removeFilter(c.mask);
+    } catch {
+      /* gone */
+    }
+    try {
+      c.mask.release();
+    } catch {
+      /* gone */
+    }
+    try {
+      c.scene.release();
+    } catch {
+      /* gone */
+    }
+    st.circles.delete(key);
+    dropped = true;
+  }
+  return dropped;
 }
 
 /** The main picture's copies for the vertical picture's "@program" layers, laid out where each shows. */
@@ -562,6 +659,7 @@ function dropVertical() {
   dropDisplay("vertical");
   dropDisplay("output");
   for (const [lid] of [...st.vitems]) removeItemFrom(st.vitems, lid);
+  dropCircles("vertical");
   for (const p of st.progs.values()) for (const [lid] of [...p.items]) removeItemFrom(p.items, lid);
   try {
     st.vnest?.remove();
@@ -756,7 +854,7 @@ function removeInput(id) {
 }
 
 function addItem(col, layer) {
-  const input = st.inputs.get(layer.source);
+  const input = inputOf(layer);
   if (!input || !col.scene) return false;
   const item = col.scene.add(input);
   try {
@@ -823,9 +921,16 @@ function reorder(col, order) {
 
 function applyTransform(it, force = false) {
   if (it.prog) return placeProgram(it, force);
+  if (it.layer.circle) return placeCircle(it, force);
   const size = st.sizes.get(it.layer.source);
-  // In a program copy, the layer clipped to the part that shows (nothing of it: hidden).
-  const layer = it.region ? (clipLayer(it.layer, size, it.region) ?? { ...it.layer, sound: null, visible: false }) : it.layer;
+  const hidden = () => ({ ...it.layer, sound: null, visible: false });
+  // In a program copy, the layer clipped to the part that shows (nothing of it: hidden). Inside a round layer's nested
+  // scene, its picture stretched over the canvas (hidden until the source's size is known).
+  const layer = it.region
+    ? (clipLayer(it.layer, size, it.region) ?? hidden())
+    : it.layer.circleIn
+      ? (circleInner(it.layer, size, it.layer.circleIn) ?? hidden())
+      : it.layer;
   const factor = layer.sound ? (st.factors.get(it.layer.id) ?? 1) : 1;
   const t = itemTransform(layer, size, factor);
   setSelected(it);
@@ -882,9 +987,33 @@ function placeProgram(it, force) {
   it.last = t;
 }
 
+/**
+ * A round layer's nested scene in its picture: at the layer's box, scaled down from the canvas (circleLayer.js). Not
+ * cropped and anchored at its top-left corner, so the size OBS gives the nested scene never moves it.
+ */
+function placeCircle(it, force) {
+  const factor = it.layer.sound ? (st.factors.get(it.layer.id) ?? 1) : 1;
+  const t = circleItem(it.layer, it.layer.circle, factor);
+  setSelected(it);
+  if (!force && JSON.stringify(it.last) === JSON.stringify(t)) return;
+  const item = it.item;
+  item.deferUpdateBegin();
+  try {
+    item.alignment = 5; // top left
+    item.boundsType = 0;
+    item.position = t.position;
+    item.scale = t.scale;
+    item.crop = { left: 0, top: 0, right: 0, bottom: 0 };
+    item.visible = t.visible;
+  } finally {
+    item.deferUpdateEnd();
+  }
+  it.last = t;
+}
+
 /** Layer opacity: OBS's Color Correction filter, only on layers that aren't fully opaque. */
 function setOpacity(layer) {
-  const input = st.inputs.get(layer.source);
+  const input = inputOf(layer);
   if (!input) return;
   let f = st.filters.get(layer.id);
   if (layer.opacity >= 0.999) {
@@ -1789,6 +1918,7 @@ async function describe({ shots = false } = {}) {
     main: [...st.items.values()].map(one),
     vertical: [...st.vitems.values()].map(one),
     programs: [...st.progs].map(([id, p]) => ({ id, size: [p.scene.source?.width, p.scene.source?.height], items: [...p.items.values()].map(one) })),
+    circles: [...st.circles].map(([key, c]) => ({ key, id: c.id, items: [...c.items.values()].map(one) })),
     nest: st.vnest ? one({ item: st.vnest, layer: { id: "vnest", source: "wl-vertical" }, input: st.vscene?.source }) : null,
     canvases: [st.ctx?.canvasId ?? null, st.vctx?.canvasId ?? null],
     displays: Object.fromEntries(st.displays),
@@ -1832,14 +1962,19 @@ function prepareScene(scene) {
   return changed ? { ...scene, sources } : scene;
 }
 
-/** OBS's mask filter needs a file. One circle, written once, shared by every source that asks for it. */
-function circleMaskPath() {
-  if (st.circleMask) return st.circleMask;
+/**
+ * OBS's mask filter needs a file: one per box shape (a circle for a square box, a pill for a longer one), written once
+ * and shared by every round layer of that shape. Large, so its edge stays sharp when it's stretched over a whole canvas
+ * (circleLayer.js).
+ */
+function roundMaskPath(aspect = 1) {
+  const known = st.masks.get(aspect);
+  if (known) return known;
   const dir = st.appData ? path.join(st.appData, "masks") : path.join(os.tmpdir(), "wl-masks");
   mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, "circle.png");
-  if (!existsSync(file)) writeFileSync(file, circlePng(256));
-  st.circleMask = file;
+  const file = path.join(dir, `round-${aspect.toFixed(2)}.png`);
+  if (!existsSync(file)) writeFileSync(file, roundMaskPng(aspect, 1024));
+  st.masks.set(aspect, file);
   return file;
 }
 
@@ -1870,7 +2005,6 @@ function applyFilters(id, input, filters) {
   for (const spec of filters ?? []) {
     try {
       const settings = { ...spec.settings };
-      if (spec.shape === "circle") settings.image = circleMaskPath();
       const f = st.osn.FilterFactory.create(spec.obsId, obsName(`${id}-${spec.name}`), settings);
       input.addFilter(f);
       made.push(f);
