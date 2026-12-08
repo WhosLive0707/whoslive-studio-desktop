@@ -18,3 +18,4 @@ button {
   color: #e6edf5; font: inherit; font-weight: 600; cursor: pointer;
 }
 button:hover { border-color: #2c3d52; }
+.live { color: #00e5b0; font-weight: 600; }

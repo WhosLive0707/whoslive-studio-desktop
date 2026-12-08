@@ -85,6 +85,7 @@ if (hello?.trusted) {
             circleMask: true,
             maxOverlayPlanes: 2,
             overlayIdleFps: true,
+            outputWindow: true,
           },
           /** preview(rect, show, "vertical") shows the vertical picture's own canvas in Studio's 9:16 tile. */
           verticalPreview: true,
@@ -103,13 +104,25 @@ if (hello?.trusted) {
             reconnect: (url, canvas) => engineCall("reconnectStream", { url, canvas }),
             stop: (canvas) => engineCall("stopStream", { canvas })
           },
+          /** The vertical picture in a window of its own, "WhosLive Output (TikTok)", for TikTok LIVE Studio's Window
+           *  capture (capabilities.outputWindow). OBS draws it there: the same picture the engine streams, and it stays
+           *  while the window is open, live or not, even if Studio takes the vertical picture away (setVerticalScene
+           *  null); it goes once the window closes. Studio still sends the vertical scene. open() opens it or brings it
+           *  forward; close() closes it; isOpen() resolves { open }. The "output-window" event ({ open }) says when it
+           *  opens and closes, including when the streamer closes it. */
+          outputWindow: {
+            open: () => ipcRenderer.invoke("engine:outputWindow", { open: true }),
+            close: () => ipcRenderer.invoke("engine:outputWindow", { open: false }),
+            isOpen: () => ipcRenderer.invoke("engine:outputWindow", { query: true })
+          },
           /** Studio's overlays on the engine's stream (src/engine/overlayFeed.js): where the overlay page connects
            *  ({ port, key }), and the compositor's messages for it (pictures as ArrayBuffers). */
           overlay: {
             endpoint: () => ipcRenderer.invoke("engine:overlayEndpoint"),
             post: (msg) => ipcRenderer.send("engine:overlay", msg)
           },
-          /** Events: open, relay, closed, format, output, stats, levels, encoder-failed, source-error, crashed. */
+          /** Events: open, relay, closed, format, output, stats, levels, encoder-failed, source-error, crashed,
+           *  output-window. */
           onEvent: (fn) => {
             if (typeof fn !== "function") return () => void 0;
             engineFns.add(fn);

@@ -4,9 +4,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { closeConfirmed, closeDecision, LIVE_CLOSE_DIALOG } from "../../src/closeGuard.js";
+import { closeConfirmed, closeDecision, LIVE_CLOSE_DIALOG, OUTPUT_CLOSE_DIALOG, outputCloseDecision } from "../../src/closeGuard.js";
 
 const mainPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../src/main.js");
+const outputPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../src/outputWindow.js");
 
 test("ask only while live, until the streamer confirms or an update is restarting", () => {
   assert.equal(closeDecision({ live: false, confirmed: false, restarting: false }), "allow");
@@ -120,4 +121,49 @@ test("quit while live asks the same way, and shutdown is not that path", () => {
   assert.match(body, /app\.quit\(\)/);
   assert.match(body, /!sessionEnding && closeDecision/);
   assert.equal(source.includes('app.on("session-end"'), false);
+});
+
+// The TikTok output window: TikTok LIVE Studio captures it, so closing it freezes TikTok. Its X asks; the app doesn't.
+test("the TikTok window's X asks until confirmed; the app closing it never asks", () => {
+  assert.equal(outputCloseDecision({ confirmed: false, byApp: false }), "ask");
+  assert.equal(outputCloseDecision({ confirmed: true, byApp: false }), "allow");
+  assert.equal(outputCloseDecision({ confirmed: false, byApp: true }), "allow");
+  assert.equal(outputCloseDecision({ confirmed: true, byApp: true }), "allow");
+  assert.equal(OUTPUT_CLOSE_DIALOG.type, "warning");
+  assert.deepEqual(OUTPUT_CLOSE_DIALOG.buttons, ["Keep it open", "Close anyway"]);
+  assert.equal(OUTPUT_CLOSE_DIALOG.buttons[OUTPUT_CLOSE_DIALOG.defaultId], "Keep it open");
+  assert.equal(OUTPUT_CLOSE_DIALOG.buttons[OUTPUT_CLOSE_DIALOG.cancelId], "Keep it open", "Escape keeps it open");
+  assert.equal(OUTPUT_CLOSE_DIALOG.noLink, true);
+  assert.equal(OUTPUT_CLOSE_DIALOG.title, "WhosLive Output (TikTok)");
+  assert.equal(OUTPUT_CLOSE_DIALOG.message, "This freezes your TikTok stream");
+  assert.equal(OUTPUT_CLOSE_DIALOG.buttons[1], "Close anyway");
+  assert.equal(closeConfirmed(1), true, "the second button closes");
+  assert.equal(closeConfirmed(0), false);
+});
+
+test("the TikTok window has no minimize button, comes back if minimized, and its X asks first", () => {
+  const source = readFileSync(outputPath, "utf8");
+  assert.match(source, /minimizable:\s*false/);
+  assert.match(source, /w\.on\("minimize", \(\) => setImmediate\(\(\) => unminimize\(w\)\)\);/);
+  const close = handlerBody(source, 'w.on("close"');
+  assert.match(close, /outputCloseDecision\(\{\s*confirmed,\s*byApp:\s*this\.appCloses\.has\(w\)\s*\}\)\s*===\s*"allow"\)\s*return/);
+  assert.match(close, /e\.preventDefault\(\)/);
+  assert.match(close, /if \(asking\) return/);
+  assert.match(close, /dialog\s*\.showMessageBox\(w, OUTPUT_CLOSE_DIALOG\)/);
+  assert.match(close, /closeConfirmed\(response\)/);
+  assert.match(close, /confirmed = true/);
+  assert.match(close, /w\.close\(\)/);
+  // Shutdown and logoff never wait on the question; Studio closing it (close()) doesn't ask either.
+  assert.match(source, /w\.on\("session-end", \(\) => this\.appCloses\.add\(w\)\)/);
+  const appClose = handlerBody(source, "  close() {");
+  assert.ok(appClose.indexOf("this.appCloses.add(this.win)") >= 0 && appClose.indexOf("this.appCloses.add(this.win)") < appClose.indexOf("this.win.close()"), "marked before it closes");
+  assert.match(handlerBody(source, "  letClose() {"), /this\.appCloses\.add\(this\.win\)/);
+});
+
+test("quitting for real lets the TikTok window close without asking; asking to quit while live doesn't", () => {
+  const body = handlerBody(readFileSync(mainPath, "utf8"), 'app.on("before-quit"');
+  const asked = body.indexOf("LIVE_CLOSE_DIALOG");
+  const let_ = body.indexOf("output.letClose()");
+  assert.ok(asked >= 0 && let_ > asked, "after the live question's branch, which returns");
+  assert.ok(let_ < body.indexOf("engineDown = true"), "before the engine stops");
 });

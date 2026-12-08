@@ -6,6 +6,8 @@
 import { app, BrowserWindow, screen, utilityProcess } from "electron";
 import fs from "node:fs";
 import path from "node:path";
+import { CallWaits } from "./callWaits.js";
+import { earlyDevices } from "./early.js";
 import { noteStream } from "./live.js";
 import { reportPriority } from "./priority.js";
 
@@ -26,18 +28,22 @@ export function engineAvailable() {
 }
 
 /** Calls Studio may make, and how long each may take (a stream start waits for the relay). */
-const CALLS = { init: 60_000, devices: 20_000, setScene: 10_000, setVerticalScene: 10_000, setAudio: 5_000, preview: 5_000, startStream: 60_000, stopStream: 10_000, reconnectStream: 60_000, setOverlayPace: 5_000 };
+const CALLS = { init: 60_000, devices: 20_000, setScene: 10_000, setVerticalScene: 10_000, setAudio: 5_000, preview: 5_000, outputWindow: 5_000, startStream: 60_000, stopStream: 10_000, reconnectStream: 60_000, setOverlayPace: 5_000 };
 
 export class EngineClient {
-  constructor({ version, log = () => void 0, onLive = () => void 0, onPreview = () => void 0 }) {
+  constructor({ version, log = () => void 0, onLive = () => void 0, onPreview = () => void 0, onStartup = () => void 0 }) {
     this.version = version;
     this.log = log;
     this.onLive = onLive;
     this.onPreview = onPreview;
+    /** How long parts of the engine's start took ({ step, ms, ... }), for app-events.log. */
+    this.onStartup = onStartup;
     this.proc = null;
     this.ready = null;
     this.seq = 0;
-    this.waiting = new Map();
+    this.waits = new CallWaits({ limits: CALLS });
+    /** OBS started at the app's launch (warm): its device list, fetched right after, for Studio's first `devices`. */
+    this.early = null;
     this.owner = null;
     /** "main" / "vertical" -> that picture is streaming. */
     this.streams = new Map();
@@ -75,12 +81,7 @@ export class EngineClient {
       let hello = false;
       proc.on("message", (m) => {
         if (m && typeof m.id === "number") {
-          const w = this.waiting.get(m.id);
-          if (!w) return;
-          this.waiting.delete(m.id);
-          clearTimeout(w.timer);
-          if (m.ok) w.resolve(m.result);
-          else w.reject(new Error(m.error || "Engine error"));
+          this.waits.settle(m.id, !!m.ok, m.ok ? m.result : new Error(m.error || "Engine error"));
           return;
         }
         if (m?.event === "hello" && !hello) {
@@ -89,6 +90,10 @@ export class EngineClient {
           return;
         }
         if (m?.event === "log") this.log(m.data?.stage ?? "engine", m.data?.level ?? "info", m.data?.msg ?? "");
+        // Loading OBS's browser source holds the engine for a moment: calls wait for it instead of failing.
+        else if (m?.event === "busy") this.waits.pause();
+        else if (m?.event === "idle") this.waits.resume();
+        else if (m?.event === "startup") this.onStartup(m.data ?? {});
         else if (m?.event) {
           this.watchLive(m.event, m.data);
           this.send(m.event, m.data);
@@ -99,12 +104,9 @@ export class EngineClient {
         this.proc = null;
         this.ready = null;
         this.initDone = null;
+        this.early = null;
         this.stopping = false;
-        for (const w of this.waiting.values()) {
-          clearTimeout(w.timer);
-          w.reject(new Error("The engine stopped"));
-        }
-        this.waiting.clear();
+        this.waits.failAll(new Error("The engine stopped"));
         this.clearLive();
         this.dropTiles();
         if (!hello) reject(new Error(`The engine couldn't start (exit ${code})`));
@@ -121,7 +123,16 @@ export class EngineClient {
     if (type === "init") return this.init();
     if (!this.proc) {
       if (type === "stopStream") return { ok: true };
+      // The output window only shows the picture OBS already makes: never start OBS for it.
+      if (type === "outputWindow") return { shown: false };
       await this.init();
+    }
+    // Studio's first device list, when the app already asked for it at launch (warm) and it's still fresh. If that
+    // one failed, Studio's own call asks again.
+    if (type === "devices") {
+      const early = earlyDevices(this.early, Date.now());
+      this.early = null;
+      if (early) return early.catch(() => this.call("devices", args));
     }
     return this.post(type, args);
   }
@@ -129,14 +140,32 @@ export class EngineClient {
   async post(type, args) {
     const proc = await this.start();
     const id = ++this.seq;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.waiting.delete(id);
-        reject(new Error(`The engine didn't answer (${type})`));
-      }, CALLS[type] ?? 30_000);
-      this.waiting.set(id, { resolve, reject, timer });
-      proc.postMessage({ id, type, args });
-    });
+    const answer = this.waits.add(id, type);
+    proc.postMessage({ id, type, args });
+    return answer;
+  }
+
+  /**
+   * Starts OBS before Studio asks for it (at the app's launch, main.js): Studio's first page load and OBS's own start
+   * then happen at the same time, and its device list is fetched right after, ready for Studio's first `devices`.
+   * Resolves with how long OBS took to start ({ ms }, or { error }); never rejects.
+   */
+  warm() {
+    const t0 = Date.now();
+    if (this.initDone) return this.initDone.then(() => ({ ms: 0, already: true }), (e) => ({ error: String(e?.message ?? e) }));
+    return this.init().then(
+      () => {
+        const ms = Date.now() - t0;
+        // Only when nobody asked for a list meanwhile; a failed one is fetched again when Studio asks.
+        if (this.proc && !this.early) {
+          const devices = this.post("devices", {});
+          devices.catch(() => undefined);
+          this.early = { at: Date.now(), devices };
+        }
+        return { ms };
+      },
+      (e) => ({ error: String(e?.message ?? e) }),
+    );
   }
 
   init() {

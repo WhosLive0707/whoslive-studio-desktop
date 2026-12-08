@@ -1,4 +1,4 @@
-// Why Studio didn't open, and a way back to it. main.ts passes ?url=&code= along.
+// Why Studio didn't open, and a way back to it. main.js passes ?url=&code=&live=&auto= along.
 (() => {
   const q = new URLSearchParams(location.search);
   const url = q.get("url") || "";
@@ -15,6 +15,9 @@
     title.textContent = "Studio is having a moment";
     why.textContent = "Its server didn't answer properly. Try again in a minute.";
   }
+  // The app keeps checking on its own (studioRetry.js) and says when a stream is still going, so nobody closes it.
+  if (q.get("auto") === "1") document.getElementById("auto").hidden = false;
+  if (q.get("live") === "1") document.getElementById("live").hidden = false;
   const retry = document.getElementById("retry");
   if (/^https?:\/\//i.test(url)) retry.href = url;
   else retry.hidden = true;

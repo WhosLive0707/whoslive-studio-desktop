@@ -1,4 +1,4 @@
-import { app, BrowserWindow, desktopCapturer, dialog, globalShortcut, ipcMain, Menu, session, shell, webContents } from "electron";
+import { app, BrowserWindow, desktopCapturer, dialog, globalShortcut, ipcMain, Menu, net, session, shell, webContents } from "electron";
 import { autoUpdater } from "electron-updater";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -7,9 +7,12 @@ import { captureKeyOk, findAgain, rememberPick } from "./captureMemory.js";
 import { CHANNEL, OFFICIAL } from "./channel.js";
 import { closeConfirmed, closeDecision, LIVE_CLOSE_DIALOG } from "./closeGuard.js";
 import { EngineClient, engineAvailable } from "./engine/client.js";
+import { EARLY_IDLE_MS, idleEarly } from "./engine/early.js";
 import { OverlayFeed } from "./engine/overlayFeed.js";
+import { OutputWindow } from "./outputWindow.js";
 import { memoryReportOf, parseObsProcessCsv, scopedObsMemory } from "./obsMemory.js";
 import { studioFrameRate } from "./studioPace.js";
+import { problemQuery, retryDelay, studioAnswered } from "./studioRetry.js";
 import { AUTOPLAY_FREE, DATA_DIR, UA_FALLBACK } from "./names.js";
 import { ObsReader } from "./obs.js";
 import { kindOf, pickCaptureSource } from "./picker.js";
@@ -58,7 +61,8 @@ const obs = new ObsReader();
 /** app-events.log (appLog.js): why a stream ended when the engine only says "stopped". */
 let appLogFn = null;
 const appLog = (event, fields) => (appLogFn ??= createAppLog(app.getPath(DATA_DIR)))(event, { live: !!engine?.streaming, ...fields });
-/** OBS's engine (libobs) for capture, encoding and streaming in the downloadable app: started on Studio's first call. */
+/** OBS's engine (libobs) for capture, encoding and streaming in the downloadable app: started at the app's launch
+ *  (startEngineEarly), so it's up, or nearly, when Studio's page has loaded and asks for it. */
 let engine = null;
 const useEngine = () => engine ??= new EngineClient({
   version: app.getVersion(),
@@ -74,9 +78,34 @@ const useEngine = () => engine ??= new EngineClient({
     applyStudioPace();
   },
   onPreview: () => banner?.place(),
+  // How long OBS's browser source took to get ready ({ step: "overlay-files" | "overlay-engine", ms, ... }).
+  onStartup: (s) => appLog("engine-startup", s),
 });
+/**
+ * OBS starts with the app instead of when Studio's page asks for it, so the page's load and OBS's start overlap and
+ * the streamer's setup comes up sooner. Nobody using it within EARLY_IDLE_MS (signed out, say): it stops, and starts
+ * again when Studio asks. The second copy of the app (which hands over to the first and quits) never starts one.
+ */
+function startEngineEarly() {
+  if (!engineAvailable() || !app.hasSingleInstanceLock()) return;
+  const client = useEngine();
+  void client.warm().then((r) => appLog("engine-ready", { early: true, ...r }));
+  setTimeout(() => {
+    if (engine !== client || !idleEarly({ owner: client.owner, running: !!client.proc, streaming: client.streaming })) return;
+    appLog("engine-idle-stop", {});
+    void client.stop();
+  }, EARLY_IDLE_MS).unref?.();
+}
 /** Studio's overlays for the engine's stream (overlayFeed.js): started on Studio's first call. */
 let overlayFeed = null;
+// The vertical picture's own window for TikTok LIVE Studio's Window capture (outputWindow.js).
+const output = new OutputWindow({
+  engine: () => useEngine(),
+  icon: ICON,
+  notify: (owner, open) => {
+    if (owner && !owner.isDestroyed()) owner.send("engine:event", "output-window", { open });
+  },
+});
 /** The Studio page the overlay pages answer (its side of their video connections). */
 let overlayStudio = null;
 const useOverlayFeed = () => overlayFeed ??= new OverlayFeed({
@@ -229,9 +258,26 @@ function setUpBridge() {
   ipcMain.handle("engine:call", async (e, type, args) => {
     const owner = sender(e);
     if (!engineAvailable()) throw new Error("The engine isn't part of this install");
+    // The output window's handle and size come from the app (engine:outputWindow), never from the page.
+    if (type === "outputWindow") throw new Error("Not a Studio call");
     const client = useEngine();
     client.setOwner(owner);
-    return client.call(String(type), type === "preview" ? client.previewArgs(owner, args ?? {}) : args ?? {});
+    const result = await client.call(String(type), type === "preview" ? client.previewArgs(owner, args ?? {}) : args ?? {});
+    // An engine that started (again, after a crash): the open output window gets its picture back.
+    if (type === "init") output.place();
+    return result;
+  });
+  // The vertical picture's own window, for TikTok LIVE Studio's Window capture: open (or bring forward), close, or
+  // ask whether it's open. Trusted Studio page only. The "output-window" event says when it opens and closes.
+  ipcMain.handle("engine:outputWindow", (e, o) => {
+    const owner = sender(e);
+    if (!engineAvailable()) throw new Error("The engine isn't part of this install");
+    if (o?.query) return { open: output.isOpen() };
+    if (o?.open === false) {
+      output.close();
+      return { open: false };
+    }
+    return output.open(owner);
   });
   // Studio's overlays (chat, text, alerts, images...) for the engine's stream: where the overlay page connects, and
   // Studio's compositor messages for it. Trusted Studio page only.
@@ -336,9 +382,46 @@ function setUpBridge() {
     if (e.senderFrame?.url.startsWith(PAGES_URL)) void chooseStudio();
   });
 }
+/**
+ * Studio's page couldn't open (no answer, or the site said 404 or 5xx, say while a new version is being published).
+ * The problem page shows, and the app keeps checking on its own (2 s, 4 s, 8 s, then every 15 s) and puts Studio back
+ * the moment the site answers (studioRetry.js). A stream keeps going meanwhile: the engine streams, not the page.
+ */
+const studioRetry = { timer: null, attempt: 0 };
 function showProblem(code, url) {
   if (!win || win.isDestroyed()) return;
-  void win.loadFile(PAGE("offline.html"), { query: { url, code: String(code) } });
+  const live = !!engine?.streaming;
+  appLog("studio-unavailable", { code, live, attempt: studioRetry.attempt });
+  void win.loadFile(PAGE("offline.html"), { query: problemQuery(code, url, live) });
+  retryStudioLater();
+}
+function retryStudioLater() {
+  clearTimeout(studioRetry.timer);
+  studioRetry.timer = setTimeout(() => void retryStudio(), retryDelay(studioRetry.attempt++));
+}
+/** Studio opened: no more checks, and the next problem starts from the shortest wait. */
+function studioOpened() {
+  clearTimeout(studioRetry.timer);
+  studioRetry.timer = null;
+  studioRetry.attempt = 0;
+}
+const onProblemPage = () => !!win && !win.isDestroyed() && win.webContents.getURL().startsWith(PAGES_URL);
+async function retryStudio() {
+  // Only while the problem page is up: Try again, or another address, may already have taken over.
+  if (!onProblemPage()) return;
+  const url = studioUrl();
+  let status = 0;
+  try {
+    const probe = new URL(url);
+    probe.searchParams.set("wlcheck", String(Date.now()));
+    status = (await net.fetch(probe.toString(), { method: "GET", signal: AbortSignal.timeout(10_000) })).status;
+  } catch {
+    /* no answer yet */
+  }
+  if (!onProblemPage()) return;
+  if (!studioAnswered(status)) return retryStudioLater();
+  appLog("studio-back", { live: !!engine?.streaming, attempt: studioRetry.attempt });
+  void win.loadURL(url).catch(() => void 0);
 }
 let lastGone = 0;
 /** Studio's address with why its page went (gone=reason&code=exit code), read once by Studio for its crash count. */
@@ -464,7 +547,9 @@ function createWindow() {
     if (isMain && code !== -3 && isTrusted(url)) showProblem(0, studioUrl());
   });
   wc.on("did-navigate", (_e, url, status) => {
-    if (status >= 400 && isTrusted(url)) showProblem(status, studioUrl());
+    if (!isTrusted(url)) return;
+    if (status >= 400) showProblem(status, studioUrl());
+    else studioOpened();
   });
   wc.on("render-process-gone", (_e, d) => {
     appLog("page-gone", { reason: d.reason, exitCode: d.exitCode });
@@ -699,6 +784,7 @@ app.whenReady().then(() => {
   }
   buildMenu();
   createWindow();
+  startEngineEarly();
   app.on("activate", () => {
     if (!win) createWindow();
   });
@@ -737,6 +823,8 @@ app.on("before-quit", (e) => {
     });
     return;
   }
+  // Quitting for real now: the TikTok output window closes without asking (its X still asks).
+  output.letClose();
   if (engineDown || !engine?.proc) return;
   e.preventDefault();
   engineDown = true;
