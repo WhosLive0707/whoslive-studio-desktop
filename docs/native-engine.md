@@ -199,6 +199,8 @@ engine.capabilities = {
   circleMask: true,      // OBS alpha mask, circle or a mask file
   maxOverlayPlanes: 2,   // please send at most two overlay browser sources per canvas
   overlayIdleFps: true,  // the app already slows idle overlay pages; nothing to send
+  record: true,          // Record: OBS records the main picture (see below)
+  clips: true,           // Clip: OBS's replay buffer while live (see below)
   outputWindow: true,    // the vertical picture in its own window, for TikTok LIVE Studio (see below)
 }
 ```
@@ -228,18 +230,37 @@ A larger file has to use `file`. Phone cameras and live effect cams have no file
 
 ### `chromaKey` and `circleMask`
 
-On a `camera`, `image` or `media` source. The filter applies to the whole source, so send it only when every visible layer of that source wants the same key or mask. Flip and scale-to-sound are already native layer fields; a camera that only flips or scales does not need an overlay plane.
+On a `camera`, `image` or `media` source. A chroma key or a mask file applies to the whole source, so send it only when every visible layer of that source wants the same key or mask. Flip and scale-to-sound are already native layer fields; a camera that only flips or scales does not need an overlay plane.
 
 ```js
 chroma: { color: "#00ff00", similarity?: 1-1000, smoothness?: 1-1000, spill?: 1-1000 } // defaults 400, 80, 100
 mask: "circle" | { file: "C:\\path\\mask.png" }
 ```
 
-`chroma` is OBS's chroma key. `mask: "circle"` is OBS's alpha mask with a circle the app generates. A bad color is ignored and the source still loads.
+`chroma` is OBS's chroma key. `mask: "circle"` belongs to the picture it's sent in: send it when every visible layer of that source in that picture is round. The app then draws each of those layers through a nested scene of its own with OBS's alpha mask, so the circle sits exactly inside the layer's box after its crop, and the same camera can still be a rectangle in the other picture. `mask: { file }` is OBS's alpha mask on the whole source, with that image's transparency. A bad color is ignored and the source still loads.
 
 ### `maxOverlayPlanes`
 
 Send at most two `kind: "overlay"` sources per canvas (the main picture and the vertical picture counted separately). Use one when every Studio-drawn layer can sit above the native sources. Use a second only for layers that must stay behind a native source, such as a background under the game. The app still creates every overlay an older Studio sends, so a page that has not opted in is unchanged.
+
+### `record` and `clips`
+
+Record and Clip in the app are OBS's own recording and replay buffer, so they cost the stream nothing in the page. Both save MP4 files to `Videos\WhosLive Studio` (the app picks the folder, never the page). When `record` is missing (an older app), keep Record hidden in the app as today.
+
+```js
+await engine.record.start();            // { ok, encoder, startedAt } once OBS is recording; throws "There's nothing to record yet."
+const r = await engine.record.stop();   // { state: "stopped", file, seconds, error? } once the file is finished
+const c = await engine.clip();          // while live: { ok: true, file, seconds: 30 }; throws "Clips work while you're live."
+await engine.showFile(c.file);          // File Explorer on that file (only files in the recordings folder); false otherwise
+```
+
+- **Record** is the main picture on its own encoder, live or not. Starting or ending a stream never touches it, as in OBS. Track 1 is the sound, the same mix the stream has. The file is fragmented MP4, so a crash still leaves a playable file. The bitrate follows the recorded size (15 Mbps at 1080p60, 6 to 40 Mbps).
+- Pressing Record while OBS is already recording (Studio reloaded mid-recording) gives that recording back: `{ ok: true, already: true, startedAt }`, so the timer and Stop still work. A second recording never starts.
+- While recording, the picture keeps one size: a stream that starts mid-recording goes out at the recording's size instead of scaling the canvas, and a canvas change from Studio waits until both have ended.
+- Closing Studio or quitting the app finishes the file first.
+- **Clip** saves the last 30 seconds of the main stream. It runs on the stream's own encoder (no second encode) from the moment the stream is open until it ends, so it exists only while live. Pressing it twice before the file is written gives one clip.
+- Events: `recording` `{ state: "started", encoder, startedAt }` and `{ state: "stopped", file, seconds, error? }` on every start and stop, including one OBS made on its own (a full disk, a failed encoder). Show the result from this event, not from `stop()`, so it shows once. A stop with nothing recording (the engine restarted after a crash) still sends one, with `file: ""`. After a `crashed` event, an app recording is over: what OBS wrote is in the folder. `clips` `{ ready: true, seconds: 30 }` when Clip can be used and `{ ready: false }` when it can't (the stream ended or reconnects).
+- A recording whose encoder fails says so in `error`, keeps what was recorded, and the next recording uses the next encoder. The stream keeps its own encoder choice.
 
 ### `outputWindow`
 
