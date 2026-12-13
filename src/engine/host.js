@@ -18,7 +18,7 @@ import { CLIP_NAME, CLIP_SECONDS, RECORDING_FORMAT, RECORDING_MUXER, RECORDING_N
 import { RelayLink } from "./relay.js";
 import { AUDIO_ONLY, MASK_ALPHA } from "./sources.js";
 import { circleInner, circleItem } from "./circleLayer.js";
-import { beginEnginePriority } from "./priority.js";
+import { beginEnginePriority, processPriorityFor } from "./priority.js";
 import { BROWSER_FILES_MS, BROWSER_SOURCE, browserLoadNow, browserPaths, parkBrowser, unparkBrowser, warmFiles } from "./browserEngine.js";
 import { applyWindowsPriority } from "./winPriority.js";
 import { hostError, hostStarted } from "./startError.js";
@@ -102,6 +102,8 @@ const st = {
   pace: new Map(),
   /** What priority actually landed: { process, gpu }. Null names mean that part was refused or isn't Windows. */
   priority: { process: null, gpu: null },
+  /** The process priority last asked of obs-studio-node (priority.js): Normal, Above Normal while streaming or recording. */
+  processAsked: null,
   appData: "",
   mediaDir: "",
   // Round layers' mask images, by box shape (roundAspect) -> file.
@@ -136,19 +138,22 @@ function publishPriority(next) {
   log("priority", "info", `process ${next.process ?? "unchanged"}, gpu ${next.gpu ?? "unchanged"}`);
 }
 
-/** Above Normal on obs64, and OBS's GPU scheduling class. A missing API or a refused class stays at what Windows gave it. */
+/** OBS's default priority on obs64 (Normal), and OBS's GPU scheduling class. A missing API or a refused class stays at
+ *  what Windows gave it. */
 function raisePriority(osn) {
   beginEnginePriority({
     platform: process.platform,
     rootPid: process.pid,
-    setProcess: () => {
+    setProcess: (name) => {
       if (typeof osn.NodeObs.SetProcessPriority !== "function") return false;
-      // Runs inside obs64 (obs-studio-node's server): SetPriorityClass(ABOVE_NORMAL), which needs no administrator.
-      osn.NodeObs.SetProcessPriority("AboveNormal");
+      // Runs inside obs64 (obs-studio-node's server): SetPriorityClass, which needs no administrator.
+      osn.NodeObs.SetProcessPriority(name);
+      st.processAsked = name;
       return true;
     },
     applyNative: (pid) => applyWindowsPriority(pid),
-    onResult: publishPriority,
+    // The GPU class can land after a stream already raised the process priority: the report keeps the latest one.
+    onResult: (r) => publishPriority({ ...r, process: r.process && (st.processAsked ?? r.process) }),
   });
   // OBS's graphics setting "force GPU as render device". Already the default; setting it keeps the config there.
   try {
@@ -1938,9 +1943,27 @@ function stopClips(why = "The clip couldn't be saved.") {
 
 /* ---------------- stats ---------------- */
 
+/**
+ * Above Normal while a stream or a recording runs, OBS's default (Normal) otherwise (priority.js). Asked once per
+ * change: a refusal is logged and not retried until the next change.
+ */
+function syncProcessPriority(osn) {
+  if (typeof osn.NodeObs.SetProcessPriority !== "function") return;
+  const want = processPriorityFor({ streaming: st.outs.size > 0, recording: !!st.rec });
+  if (st.processAsked === want) return;
+  st.processAsked = want;
+  try {
+    osn.NodeObs.SetProcessPriority(want);
+    publishPriority({ ...st.priority, process: want });
+  } catch (e) {
+    log("priority", "error", `process ${want}: ${e?.message ?? e}`);
+  }
+}
+
 function statsTick() {
   const osn = st.osn;
   if (!osn) return;
+  syncProcessPriority(osn);
   try {
     const common = {
       cpu: Math.round(osn.Global.cpuPercentage * 10) / 10,

@@ -1,15 +1,25 @@
-// OBS's own process priority (Settings > Advanced > Process Priority: Above Normal) and the GPU scheduling
-// class libobs asks for on Windows (D3DKMTSetProcessSchedulingPriorityClass, then SetGPUThreadPriority on the
-// device). Above Normal needs no administrator. Realtime GPU scheduling often does, and OBS skips it when
-// hardware-accelerated GPU scheduling is on (it stutters), so a refused level falls through to the next.
+// The engine's process priority and the GPU scheduling class libobs asks for on Windows
+// (D3DKMTSetProcessSchedulingPriorityClass, then SetGPUThreadPriority on the device). The process runs at OBS's default,
+// Normal (Settings > Advanced > Process Priority), so a game in front gets the processor exactly as it would next to
+// OBS. Only while a stream or a recording runs does it go up to Above Normal, the setting streamers pick in OBS so a
+// busy game can't starve the encode; it comes back down when they end. Neither needs an administrator. Realtime GPU
+// scheduling often does, and OBS skips it when hardware-accelerated GPU scheduling is on (it stutters), so a refused
+// level falls through to the next.
 
-/** The process priority class OBS calls "Above Normal". No administrator required. */
-export const PROCESS_PRIORITY = "AboveNormal";
+/** OBS's default process priority: the engine's whenever nothing is being streamed or recorded. */
+export const IDLE_PRIORITY = "Normal";
+/** OBS's "Above Normal": while a stream or a recording runs. No administrator required. */
+export const LIVE_PRIORITY = "AboveNormal";
+
+/** The process priority for what the engine is doing now. */
+export function processPriorityFor({ streaming = false, recording = false } = {}) {
+  return streaming || recording ? LIVE_PRIORITY : IDLE_PRIORITY;
+}
 
 /** D3DKMT_SCHEDULINGPRIORITYCLASS values OBS uses. */
 export const GPU_CLASS = { Realtime: 5, High: 4, AboveNormal: 3 };
 
-const PROCESS_NAMES = new Set([PROCESS_PRIORITY]);
+const PROCESS_NAMES = new Set([IDLE_PRIORITY, LIVE_PRIORITY]);
 const GPU_NAMES = new Set(Object.keys(GPU_CLASS));
 
 /**
@@ -33,16 +43,16 @@ export function reportPriority(p) {
   };
 }
 
-/** osn's result wins when it landed; the native call fills whatever osn could not (GPU class, or the process class). */
+/** The process priority osn set, and the GPU class the native call landed. */
 export function combinePriority(processName, native) {
   return reportPriority({
-    process: processName || native?.process || null,
+    process: processName || null,
     gpu: native?.gpu || null,
   });
 }
 
 /**
- * Asks for Above Normal on the engine process, then (Windows only) for the GPU class.
+ * Puts the engine process at OBS's default (Normal), then (Windows only) asks for the GPU class.
  * `setProcess` returning false, or throwing, leaves the process priority unset.
  * `applyNative` throwing, or a non-Windows platform, leaves the GPU class unset. Nothing here throws.
  * `onResult` runs once with the process priority, then again if the native call adds a GPU class.
@@ -51,8 +61,8 @@ export function beginEnginePriority({ platform, rootPid, setProcess, applyNative
   let processName = null;
   try {
     if (setProcess) {
-      const ok = setProcess();
-      if (ok !== false) processName = PROCESS_PRIORITY;
+      const ok = setProcess(IDLE_PRIORITY);
+      if (ok !== false) processName = IDLE_PRIORITY;
     }
   } catch {
     processName = null;

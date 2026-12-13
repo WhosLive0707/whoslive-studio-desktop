@@ -64,7 +64,7 @@ export function trustedOrigins(current) {
   return out;
 }
 
-const isBlank = (url) => url === "" || url === "about:blank";
+export const isBlank = (url) => url === "" || url === "about:blank";
 
 export function openTarget(url, trusted) {
   if (isBlank(url)) return "app";

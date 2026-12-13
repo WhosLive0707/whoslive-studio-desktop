@@ -1,14 +1,15 @@
-// Sets the obs64 process OBS's engine runs in: Above Normal (SetPriorityClass), then the GPU scheduling class
-// OBS asks for (D3DKMTSetProcessSchedulingPriorityClass). SetGPUThreadPriority has to run on OBS's own D3D device,
-// which obs-studio-node does not expose; the scheduling class is the part another process can set, and libobs
-// still sets the thread priority itself when it can. A refused class falls through inside one PowerShell call.
-// No administrator: Realtime is attempted and, when Windows refuses it, High then Above Normal are.
+// Sets the GPU scheduling class OBS asks for (D3DKMTSetProcessSchedulingPriorityClass) on the obs64 process OBS's
+// engine runs in. Its processor priority isn't touched here: obs-studio-node sets that (priority.js), Normal like OBS
+// unless a stream or a recording runs. SetGPUThreadPriority has to run on OBS's own D3D device, which obs-studio-node
+// does not expose; the scheduling class is the part another process can set, and libobs still sets the thread
+// priority itself when it can. A refused class falls through inside one PowerShell call. No administrator: Realtime
+// is attempted and, when Windows refuses it, High then Above Normal are.
 import { execFile as execFileDefault } from "node:child_process";
 import { GPU_CLASS, gpuTryOrder } from "./priority.js";
 
 const CLASS_NAME = Object.fromEntries(Object.entries(GPU_CLASS).map(([name, n]) => [n, name]));
 
-/** PowerShell that finds this app's obs64.exe and applies the classes. The try order is gpuTryOrder's. */
+/** PowerShell that finds this app's obs64.exe and applies the GPU class. The try order is gpuTryOrder's. */
 export function priorityScript(rootPid) {
   const off = gpuTryOrder(false).map((name) => GPU_CLASS[name]).join(",");
   const on = gpuTryOrder(true).map((name) => GPU_CLASS[name]).join(",");
@@ -29,7 +30,6 @@ using System.Runtime.InteropServices;
 public static class WlPri {
   [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr OpenProcess(uint a, bool i, int pid);
   [DllImport("kernel32.dll", SetLastError=true)] public static extern bool CloseHandle(IntPtr h);
-  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool SetPriorityClass(IntPtr h, uint c);
   [DllImport("gdi32.dll")] public static extern int D3DKMTSetProcessSchedulingPriorityClass(IntPtr h, int p);
 }
 "@
@@ -47,7 +47,6 @@ function Under([int]$of) {
   }
   return $false
 }
-$proc = "fail"
 $gpu = "fail"
 $found = 0
 foreach ($p in $all) {
@@ -57,7 +56,6 @@ foreach ($p in $all) {
   $h = [WlPri]::OpenProcess(0x1200, $false, [int]$p.ProcessId)
   if ($h -eq [IntPtr]::Zero) { continue }
   try {
-    if ([WlPri]::SetPriorityClass($h, 0x8000)) { $proc = "AboveNormal" }
     foreach ($c in $order) {
       $st = [WlPri]::D3DKMTSetProcessSchedulingPriorityClass($h, [int]$c)
       if ($st -eq 0) { $gpu = $names[[int]$c]; break }
@@ -65,7 +63,6 @@ foreach ($p in $all) {
   } finally { [void][WlPri]::CloseHandle($h) }
 }
 Write-Output "found=$found"
-Write-Output "process=$proc"
 Write-Output "gpu=$gpu"
 `.trim();
 }
@@ -80,7 +77,6 @@ export function parsePriorityOutput(text) {
   const found = Number(lines.found) > 0;
   return {
     found,
-    process: lines.process === "AboveNormal" ? "AboveNormal" : null,
     gpu: lines.gpu === "Realtime" || lines.gpu === "High" || lines.gpu === "AboveNormal" ? lines.gpu : null,
   };
 }
@@ -90,7 +86,7 @@ export function parsePriorityOutput(text) {
  * script resolves to nothing applied. Never throws.
  */
 export function applyWindowsPriority(rootPid, { platform = process.platform, execFile = execFileDefault } = {}) {
-  const empty = { found: false, process: null, gpu: null };
+  const empty = { found: false, gpu: null };
   if (platform !== "win32") return Promise.resolve({ ...empty, skipped: "platform" });
   const pid = Number(rootPid);
   if (!Number.isInteger(pid) || pid <= 0) return Promise.resolve({ ...empty, skipped: "pid" });
