@@ -96,11 +96,12 @@ test("Studio drives OBS: scene, devices, mixer, preview, then a stream that reac
   await h.until(() => h.events.find((e) => e.event === "hello"));
   const init = await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
   assert.equal(init.ready, true);
-  assert.deepEqual(init.priority, { process: "AboveNormal", gpu: null });
+  // OBS's default priority while nothing is streamed or recorded: a game in front gets the processor as next to OBS.
+  assert.deepEqual(init.priority, { process: "Normal", gpu: null });
   assert.deepEqual(h.osnLog().find((e) => e[0] === "browser-hw"), ["browser-hw", true]);
-  assert.deepEqual(h.osnLog().find((e) => e[0] === "priority"), ["priority", "AboveNormal"]);
+  assert.deepEqual(h.osnLog().filter((e) => e[0] === "priority"), [["priority", "Normal"]]);
   assert.deepEqual(h.osnLog().find((e) => e[0] === "gpu-render"), ["gpu-render", true]);
-  const pri = await h.until(() => h.events.find((e) => e.event === "stats" && e.data.priority?.process === "AboveNormal"));
+  const pri = await h.until(() => h.events.find((e) => e.event === "stats" && e.data.priority?.process === "Normal"));
   assert.equal(pri.data.priority.gpu, null);
 
   const dev = await h.call("devices", {});
@@ -204,12 +205,20 @@ test("Studio drives OBS: scene, devices, mixer, preview, then a stream that reac
   await h.until(() => relay.got.bytes > 8000);
   assert.deepEqual([...relay.got.firstBytes], [0x1a, 0x45, 0xdf, 0xa3]); // the stream starts with its Matroska header
   assert.ok(h.events.some((e) => e.event === "relay" && e.data.type === "ready"));
+  // Live: Above Normal, so a busy game can't starve the encode (OBS's own setting for that).
+  const up = await h.until(() => h.events.find((e) => e.event === "stats" && e.data.live && e.data.priority?.process === "AboveNormal"), 4000);
+  assert.ok(up);
+  assert.deepEqual(h.osnLog().filter((e) => e[0] === "priority").map((e) => e[1]), ["Normal", "AboveNormal"]);
 
   await h.call("stopStream", {});
   const closed = await h.until(() => h.events.find((e) => e.event === "closed"), 6000);
   assert.equal(relay.got.ended, true);
   assert.equal(closed.data.code, 1000);
   assert.ok(h.osnLog().some((e) => e[0] === "stream-stop"));
+  // The stream ended: back to OBS's default, once.
+  const at = h.events.length;
+  await h.until(() => h.events.slice(at).find((e) => e.event === "stats" && e.data.priority?.process === "Normal"), 4000);
+  assert.deepEqual(h.osnLog().filter((e) => e[0] === "priority").map((e) => e[1]), ["Normal", "AboveNormal", "Normal"]);
 });
 
 test("a failed GPU encoder: the link closes for a reconnect, and the reconnect uses the next encoder", { skip }, async (t) => {
