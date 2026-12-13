@@ -3,3 +3,8 @@ dist/
 release/
 vendor/
 sources/
+bench-out/
+scripts/bench/.out/
+scripts/bench/gpu-load/spin.exe
+scripts/bench/gpu-load/*.obj
+scripts/bench/gpu-load/build.log
