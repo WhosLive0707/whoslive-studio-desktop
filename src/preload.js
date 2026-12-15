@@ -86,7 +86,8 @@ if (hello?.trusted) {
             maxOverlayPlanes: 2,
             overlayIdleFps: true,
             record: true,
-            clips: true,
+            // Clip is off (engine/host.js CLIPS_ON): its replay buffer could freeze the engine when the stream's link dropped.
+            clips: false,
             outputWindow: true,
           },
           /** preview(rect, show, "vertical") shows the vertical picture's own canvas in Studio's 9:16 tile. */
