@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { beginEnginePriority, combinePriority, gpuChoice, gpuTryOrder, reportPriority } from "../../src/engine/priority.js";
+import { beginEnginePriority, combinePriority, gpuChoice, gpuTryOrder, IDLE_PRIORITY, LIVE_PRIORITY, processPriorityFor, reportPriority } from "../../src/engine/priority.js";
 import { applyWindowsPriority, parsePriorityOutput, priorityScript } from "../../src/engine/winPriority.js";
 
 test("GPU priority follows OBS: Realtime first, High when hardware scheduling is on, then the next class down", () => {
@@ -12,23 +12,40 @@ test("GPU priority follows OBS: Realtime first, High when hardware scheduling is
   assert.equal(gpuChoice(false, { Realtime: true }), "Realtime");
 });
 
-test("priority is Above Normal on the engine, and a failure or a non-Windows machine leaves the rest unset", async () => {
+test("the engine runs at OBS's default priority, Above Normal only while it streams or records", () => {
+  assert.equal(IDLE_PRIORITY, "Normal");
+  assert.equal(LIVE_PRIORITY, "AboveNormal");
+  assert.equal(processPriorityFor({}), "Normal");
+  assert.equal(processPriorityFor(), "Normal");
+  assert.equal(processPriorityFor({ streaming: true }), "AboveNormal");
+  assert.equal(processPriorityFor({ recording: true }), "AboveNormal");
+  assert.equal(processPriorityFor({ streaming: false, recording: false }), "Normal");
+  assert.deepEqual(reportPriority({ process: "Normal", gpu: "High" }), { process: "Normal", gpu: "High" });
+  assert.deepEqual(reportPriority({ process: "AboveNormal", gpu: "High" }), { process: "AboveNormal", gpu: "High" });
+});
+
+test("priority starts at Normal on the engine, and a failure or a non-Windows machine leaves the rest unset", async () => {
   const linux = [];
+  const asked = [];
   let native = 0;
   const first = beginEnginePriority({
     platform: "linux",
     rootPid: 10,
-    setProcess: () => true,
+    setProcess: (name) => {
+      asked.push(name);
+      return true;
+    },
     applyNative: () => {
       native++;
-      return { process: "AboveNormal", gpu: "High" };
+      return { gpu: "High" };
     },
     onResult: (r) => linux.push(r),
   });
-  assert.deepEqual(first, { process: "AboveNormal", gpu: null });
+  assert.deepEqual(asked, ["Normal"]);
+  assert.deepEqual(first, { process: "Normal", gpu: null });
   await new Promise((r) => setImmediate(r));
   assert.equal(native, 0);
-  assert.deepEqual(linux, [{ process: "AboveNormal", gpu: null }]);
+  assert.deepEqual(linux, [{ process: "Normal", gpu: null }]);
 
   const failed = [];
   beginEnginePriority({
@@ -52,13 +69,13 @@ test("priority is Above Normal on the engine, and a failure or a non-Windows mac
     setProcess: () => {
       throw new Error("access denied");
     },
-    applyNative: async () => ({ process: "AboveNormal", gpu: "High" }),
+    applyNative: async () => ({ found: true, gpu: "High" }),
     onResult: (r) => seen.push(r),
   });
   assert.deepEqual(seen[0], { process: null, gpu: null });
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
-  assert.deepEqual(seen.at(-1), { process: "AboveNormal", gpu: "High" });
+  assert.deepEqual(seen.at(-1), { process: null, gpu: "High" });
 
   const kept = [];
   beginEnginePriority({
@@ -72,8 +89,8 @@ test("priority is Above Normal on the engine, and a failure or a non-Windows mac
   });
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
-  assert.deepEqual(kept, [{ process: "AboveNormal", gpu: null }]);
-  assert.deepEqual(combinePriority("AboveNormal", { gpu: "Realtime" }), { process: "AboveNormal", gpu: "Realtime" });
+  assert.deepEqual(kept, [{ process: "Normal", gpu: null }]);
+  assert.deepEqual(combinePriority("Normal", { gpu: "Realtime" }), { process: "Normal", gpu: "Realtime" });
   assert.deepEqual(reportPriority({ process: "High", gpu: "Low" }), { process: null, gpu: null });
 });
 
@@ -92,17 +109,20 @@ test("the Windows priority call is skipped off Windows and when it fails, and a 
     platform: "win32",
     execFile: (_f, _a, _o, cb) => cb(new Error("failed")),
   });
-  assert.deepEqual(broken, { found: false, process: null, gpu: null, skipped: "error" });
+  assert.deepEqual(broken, { found: false, gpu: null, skipped: "error" });
 
   const ok = await applyWindowsPriority(10, {
     platform: "win32",
     execFile: (_f, args, _o, cb) => {
       assert.match(args[3], /\$root = 10/);
       assert.match(args[3], /if \(\$hags\) \{ 4,3 \} else \{ 5,4,3 \}/);
-      cb(null, "found=1\r\nprocess=AboveNormal\r\ngpu=High\r\n");
+      cb(null, "found=1\r\ngpu=High\r\n");
     },
   });
-  assert.deepEqual(ok, { found: true, process: "AboveNormal", gpu: "High", skipped: null });
-  assert.deepEqual(parsePriorityOutput("found=0\nprocess=fail\ngpu=fail\n"), { found: false, process: null, gpu: null });
+  assert.deepEqual(ok, { found: true, gpu: "High", skipped: null });
+  assert.deepEqual(parsePriorityOutput("found=0\ngpu=fail\n"), { found: false, gpu: null });
   assert.match(priorityScript(7), /\$root = 7/);
+  // The processor priority is obs-studio-node's to set (Normal, like OBS): the script only sets the GPU class.
+  assert.doesNotMatch(priorityScript(7), /SetPriorityClass|0x8000|process=/);
+  assert.match(priorityScript(7), /D3DKMTSetProcessSchedulingPriorityClass/);
 });

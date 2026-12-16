@@ -5,12 +5,12 @@
 // in a capture driver or encoder takes down the engine, never Studio's window: client.js restarts it.
 //
 // Messages in: { id, type, args } (see HANDLERS). Replies: { id, ok, result | error }. Events out: { event, data }.
-import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { open as openFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { encoderInfo, encoderSettings, pickEncoder } from "./encoders.js";
-import { itemTransform, levelToFactor, sameTransform, smoothFactor } from "./layout.js";
+import { ALIGN, BOUNDS, itemTransform, levelToFactor, sameTransform, smoothFactor } from "./layout.js";
 import { roundAspect, roundMaskPng } from "./maskImage.js";
 import { materializeSource, winMediaDir } from "./mediaFiles.js";
 import { diffScene, emptyDiff, planScene } from "./scene.js";
@@ -18,7 +18,7 @@ import { CLIP_NAME, CLIP_SECONDS, RECORDING_FORMAT, RECORDING_MUXER, RECORDING_N
 import { RelayLink } from "./relay.js";
 import { AUDIO_ONLY, MASK_ALPHA } from "./sources.js";
 import { circleInner, circleItem } from "./circleLayer.js";
-import { beginEnginePriority } from "./priority.js";
+import { beginEnginePriority, processPriorityFor } from "./priority.js";
 import { BROWSER_FILES_MS, BROWSER_SOURCE, browserLoadNow, browserPaths, parkBrowser, unparkBrowser, warmFiles } from "./browserEngine.js";
 import { applyWindowsPriority } from "./winPriority.js";
 import { hostError, hostStarted } from "./startError.js";
@@ -79,6 +79,10 @@ const st = {
   channels: new Map(), // studio id -> output channel (1-63) of a sound-only source (mic, desktop audio, app audio)
   levels: new Map(), // studio id -> dB (magnitude)
   sizes: new Map(), // studio id -> { width, height }
+  // The selected layer's box in the main preview (syncSelectionBox): { input, item, on, last }, made on the first selection.
+  selBox: null,
+  // The same for the vertical picture's preview (syncVerticalSelectionBox), made on the first vertical selection.
+  vselBox: null,
   factors: new Map(), // layer id -> current Scale to sound factor
   displays: new Map(), // "main" | "vertical" | "output" -> preview display name
   // Where Studio wants each picture's preview ({ hwnd, rect, show }): the vertical one is made once its canvas exists.
@@ -100,6 +104,8 @@ const st = {
   pace: new Map(),
   /** What priority actually landed: { process, gpu }. Null names mean that part was refused or isn't Windows. */
   priority: { process: null, gpu: null },
+  /** The process priority last asked of obs-studio-node (priority.js): Normal, Above Normal while streaming or recording. */
+  processAsked: null,
   appData: "",
   mediaDir: "",
   // Round layers' mask images, by box shape (roundAspect) -> file.
@@ -134,19 +140,22 @@ function publishPriority(next) {
   log("priority", "info", `process ${next.process ?? "unchanged"}, gpu ${next.gpu ?? "unchanged"}`);
 }
 
-/** Above Normal on obs64, and OBS's GPU scheduling class. A missing API or a refused class stays at what Windows gave it. */
+/** OBS's default priority on obs64 (Normal), and OBS's GPU scheduling class. A missing API or a refused class stays at
+ *  what Windows gave it. */
 function raisePriority(osn) {
   beginEnginePriority({
     platform: process.platform,
     rootPid: process.pid,
-    setProcess: () => {
+    setProcess: (name) => {
       if (typeof osn.NodeObs.SetProcessPriority !== "function") return false;
-      // Runs inside obs64 (obs-studio-node's server): SetPriorityClass(ABOVE_NORMAL), which needs no administrator.
-      osn.NodeObs.SetProcessPriority("AboveNormal");
+      // Runs inside obs64 (obs-studio-node's server): SetPriorityClass, which needs no administrator.
+      osn.NodeObs.SetProcessPriority(name);
+      st.processAsked = name;
       return true;
     },
     applyNative: (pid) => applyWindowsPriority(pid),
-    onResult: publishPriority,
+    // The GPU class can land after a stream already raised the process priority: the report keeps the latest one.
+    onResult: (r) => publishPriority({ ...r, process: r.process && (st.processAsked ?? r.process) }),
   });
   // OBS's graphics setting "force GPU as render device". Already the default; setting it keeps the config there.
   try {
@@ -327,6 +336,7 @@ async function shutdown() {
     for (const [id, i] of st.inputs) if (!st.progs.has(id)) i.release();
     osn.Global.setOutputSource(0, null);
     st.transition?.release();
+    dropSelectionBox();
     st.scene?.release();
     st.ctx?.destroy();
     osn.NodeObs.RemoveSourceCallback();
@@ -601,6 +611,7 @@ function setScene(scene) {
   let changed = syncInputs(wanted(st.plan, st.vplan), wanted(next, st.vplan));
   st.plan = next;
   if (syncLayers(mainCol(), next.layers)) changed = true;
+  syncSelectionBox();
   if (st.vplan) {
     if (syncLayers(vCol(), st.vplan.layers)) changed = true;
     if (syncPrograms()) changed = true;
@@ -644,6 +655,7 @@ function setVerticalScene(scene) {
   st.vplan = next;
   if (syncLayers(vCol(), next.layers)) changed = true;
   if (syncPrograms()) changed = true;
+  syncVerticalSelectionBox();
   // Studio's vertical preview tile and the output window, asked for before the canvas existed (or after it was
   // recreated), show it now.
   for (const c of ["vertical", "output"]) {
@@ -659,9 +671,11 @@ function setVerticalScene(scene) {
 
 /** The vertical picture goes: its items, its program copies, its nested scene and canvas. */
 function dropVertical() {
-  // Its previews go before its canvas (a display must never outlive the video context it draws).
+  // Its previews go before its canvas (a display must never outlive the video context it draws), and so does the
+  // stand-in for its selection box (an item on that canvas).
   dropDisplay("vertical");
   dropDisplay("output");
+  dropVerticalSelectionBox();
   for (const [lid] of [...st.vitems]) removeItemFrom(st.vitems, lid);
   dropCircles("vertical");
   for (const p of st.progs.values()) for (const [lid] of [...p.items]) removeItemFrom(p.items, lid);
@@ -937,7 +951,6 @@ function applyTransform(it, force = false) {
       : it.layer;
   const factor = layer.sound ? (st.factors.get(it.layer.id) ?? 1) : 1;
   const t = itemTransform(layer, size, factor);
-  setSelected(it);
   if (!force && sameTransform(it.last, t)) return;
   const item = it.item;
   item.deferUpdateBegin();
@@ -957,15 +970,187 @@ function applyTransform(it, force = false) {
   it.last = t;
 }
 
-/** Studio's selected layer: OBS draws its own selection box and handles around it in the preview (never in the stream). */
-function setSelected(it) {
-  const want = it.layer.selected === true;
-  if (it.selectedNow === want) return;
+/**
+ * Studio's selected layer: OBS draws its own selection box and handles around it in the main preview, as in OBS, and
+ * never in the stream. The box goes around a stand-in item on the layer's frame, not around the layer's own item:
+ * OBS draws no box at all around an item whose source has no picture (a game capture that hasn't caught a game yet
+ * is 0 x 0), nor the right shape around a round layer's nested scene. The stand-in is a see-through color that is
+ * never shown, so nothing of it reaches the picture, a stream or a recording; it only gives OBS's preview a box to
+ * draw the moment a layer is selected, for every kind of source.
+ */
+function syncSelectionBox() {
+  const osn = st.osn;
+  if (!osn || !st.scene) return;
+  const layer = st.plan?.layers.find((l) => l.selected && l.visible) ?? null;
+  let box = st.selBox;
+  if (!layer) {
+    if (box?.on) {
+      try {
+        box.item.selected = false;
+      } catch {
+        /* gone with OBS */
+      }
+      box.on = false;
+    }
+    return;
+  }
+  if (!box) {
+    try {
+      // Width and height only so OBS has a size to draw a box for; the layer's frame is the item's bounding box.
+      const input = osn.InputFactory.create("color_source_v3", obsName("selection-box"), { color: 0, width: 16, height: 16 });
+      const item = st.scene.add(input);
+      item.visible = false;
+      try {
+        item.video = st.ctx;
+      } catch {
+        /* a single-canvas build of obs-studio-node renders every item on its one canvas */
+      }
+      box = st.selBox = { input, item, on: false, last: "" };
+    } catch (e) {
+      log("preview", "error", `selection box: ${e?.message ?? e}`);
+      return;
+    }
+  }
+  const frame = { x: layer.x, y: layer.y, w: Math.max(1, layer.w), h: Math.max(1, layer.h) };
+  const key = JSON.stringify(frame);
   try {
-    it.item.selected = want;
-    it.selectedNow = want;
+    if (key !== box.last) {
+      const item = box.item;
+      item.deferUpdateBegin();
+      try {
+        item.alignment = ALIGN.left | ALIGN.top;
+        item.boundsType = BOUNDS.stretch;
+        item.bounds = { x: frame.w, y: frame.h };
+        item.boundsAlignment = ALIGN.center;
+        item.cropToBounds = false;
+        item.scale = { x: 1, y: 1 };
+        item.position = { x: frame.x, y: frame.y };
+        item.crop = { left: 0, top: 0, right: 0, bottom: 0 };
+        item.visible = false;
+      } finally {
+        item.deferUpdateEnd();
+      }
+      box.last = key;
+    }
+    if (!box.on) {
+      box.item.selected = true;
+      box.on = true;
+    }
+  } catch (e) {
+    log("preview", "error", `selection box: ${e?.message ?? e}`);
+  }
+}
+
+/** The stand-in for the selection box goes with the main scene. */
+function dropSelectionBox() {
+  const box = st.selBox;
+  st.selBox = null;
+  if (!box) return;
+  try {
+    box.item.remove();
   } catch {
-    /* removed meanwhile */
+    /* gone with OBS */
+  }
+  try {
+    box.input.release();
+  } catch {
+    /* gone with OBS */
+  }
+}
+
+/**
+ * The vertical picture's selected layer: OBS draws the same selection box and handles in the vertical preview, as in
+ * OBS, around a stand-in of its own on the layer's frame (vertical canvas pixels). OBS draws boxes only for the scene on
+ * its output channel (the main scene) and, in each preview, only around items on that preview's canvas: so the stand-in
+ * sits in the main scene, beside the nested vertical scene, on the vertical canvas. Like the main one it is a
+ * see-through color that is never shown, so nothing of it reaches either picture, a stream, a recording or the TikTok
+ * output window (whose preview draws no editing UI).
+ */
+function syncVerticalSelectionBox() {
+  const osn = st.osn;
+  if (!osn || !st.scene || !st.vctx) return;
+  const layer = st.vplan?.layers.find((l) => l.selected && l.visible !== false) ?? null;
+  let box = st.vselBox;
+  if (!layer) {
+    if (box?.on) {
+      try {
+        box.item.selected = false;
+      } catch {
+        /* gone with OBS */
+      }
+      box.on = false;
+    }
+    return;
+  }
+  if (!box) {
+    let input = null;
+    let item = null;
+    try {
+      input = osn.InputFactory.create("color_source_v3", obsName("vertical-selection-box"), { color: 0, width: 16, height: 16 });
+      item = st.scene.add(input);
+      item.visible = false;
+      // On the vertical canvas or not at all: on the main one OBS would draw this box in the main preview.
+      item.video = st.vctx;
+      box = st.vselBox = { input, item, on: false, last: "" };
+    } catch (e) {
+      try {
+        item?.remove();
+      } catch {
+        /* never added */
+      }
+      try {
+        input?.release();
+      } catch {
+        /* never made */
+      }
+      log("preview", "error", `vertical selection box: ${e?.message ?? e}`);
+      return;
+    }
+  }
+  const frame = { x: layer.x, y: layer.y, w: Math.max(1, layer.w), h: Math.max(1, layer.h) };
+  const key = JSON.stringify(frame);
+  try {
+    if (key !== box.last) {
+      const item = box.item;
+      item.deferUpdateBegin();
+      try {
+        item.alignment = ALIGN.left | ALIGN.top;
+        item.boundsType = BOUNDS.stretch;
+        item.bounds = { x: frame.w, y: frame.h };
+        item.boundsAlignment = ALIGN.center;
+        item.cropToBounds = false;
+        item.scale = { x: 1, y: 1 };
+        item.position = { x: frame.x, y: frame.y };
+        item.crop = { left: 0, top: 0, right: 0, bottom: 0 };
+        item.visible = false;
+      } finally {
+        item.deferUpdateEnd();
+      }
+      box.last = key;
+    }
+    if (!box.on) {
+      box.item.selected = true;
+      box.on = true;
+    }
+  } catch (e) {
+    log("preview", "error", `vertical selection box: ${e?.message ?? e}`);
+  }
+}
+
+/** The vertical stand-in goes with the vertical picture (before its canvas) or with the main scene. */
+function dropVerticalSelectionBox() {
+  const box = st.vselBox;
+  st.vselBox = null;
+  if (!box) return;
+  try {
+    box.item.remove();
+  } catch {
+    /* gone with OBS */
+  }
+  try {
+    box.input.release();
+  } catch {
+    /* gone with OBS */
   }
 }
 
@@ -998,7 +1183,6 @@ function placeProgram(it, force) {
 function placeCircle(it, force) {
   const factor = it.layer.sound ? (st.factors.get(it.layer.id) ?? 1) : 1;
   const t = circleItem(it.layer, it.layer.circle, factor);
-  setSelected(it);
   if (!force && JSON.stringify(it.last) === JSON.stringify(t)) return;
   const item = it.item;
   item.deferUpdateBegin();
@@ -1264,7 +1448,8 @@ function handleBuffer(h) {
 const previewCanvas = (c) => (c === "vertical" ? "vertical" : "main");
 const DISPLAY_NAMES = { main: "wl-preview", vertical: "wl-preview-vertical", output: "wl-output-vertical" };
 /**
- * Room around the picture in the main preview, in OBS pixels (OBS takes about half as much above and below). OBS draws
+ * Room around the picture in each preview (main and vertical), in OBS pixels (OBS takes about half as much above and
+ * below). OBS draws
  * the selection box 1 pixel outside the layer, so with no room the side of a layer that fills the picture lands
  * outside the preview and isn't drawn: the left side when the preview is a little taller than the picture, the bottom
  * when it's a little wider. For a 16:9 picture, 2 is the least that keeps all four sides of the box on screen (2 at
@@ -1299,10 +1484,10 @@ function placePreview(canvas) {
     name = DISPLAY_NAMES[canvas];
     osn.NodeObs.OBS_content_createDisplay(handleBuffer(want.hwnd), name, OBS.renderMain, false, ctx);
     st.displays.set(canvas, name);
-    // OBS's own editing UI in the main preview: the selection box and handles around the selected layer, as in OBS.
-    // The vertical picture's layers are edited in Studio, so its preview is just the picture.
-    osn.NodeObs.OBS_content_setShouldDrawUI(name, canvas === "main");
-    osn.NodeObs.OBS_content_setPaddingSize(name, canvas === "main" ? PREVIEW_UI_ROOM : 0);
+    // OBS's own editing UI in both previews: the selection box and handles around the selected layer, as in OBS.
+    // Never in the output window: TikTok LIVE Studio captures all of it.
+    osn.NodeObs.OBS_content_setShouldDrawUI(name, canvas !== "output");
+    osn.NodeObs.OBS_content_setPaddingSize(name, canvas === "output" ? 0 : PREVIEW_UI_ROOM);
     // The output window is black around the picture (TikTok LIVE Studio captures all of it).
     if (canvas === "output") osn.NodeObs.OBS_content_setPaddingColor(name, 0, 0, 0);
     else osn.NodeObs.OBS_content_setPaddingColor(name, 5, 7, 15);
@@ -1869,9 +2054,27 @@ function stopClips(why = "The clip couldn't be saved.") {
 
 /* ---------------- stats ---------------- */
 
+/**
+ * Above Normal while a stream or a recording runs, OBS's default (Normal) otherwise (priority.js). Asked once per
+ * change: a refusal is logged and not retried until the next change.
+ */
+function syncProcessPriority(osn) {
+  if (typeof osn.NodeObs.SetProcessPriority !== "function") return;
+  const want = processPriorityFor({ streaming: st.outs.size > 0, recording: !!st.rec });
+  if (st.processAsked === want) return;
+  st.processAsked = want;
+  try {
+    osn.NodeObs.SetProcessPriority(want);
+    publishPriority({ ...st.priority, process: want });
+  } catch (e) {
+    log("priority", "error", `process ${want}: ${e?.message ?? e}`);
+  }
+}
+
 function statsTick() {
   const osn = st.osn;
   if (!osn) return;
+  syncProcessPriority(osn);
   try {
     const common = {
       cpu: Math.round(osn.Global.cpuPercentage * 10) / 10,
@@ -1932,6 +2135,8 @@ async function describe({ shots = false } = {}) {
     vertical: [...st.vitems.values()].map(one),
     programs: [...st.progs].map(([id, p]) => ({ id, size: [p.scene.source?.width, p.scene.source?.height], items: [...p.items.values()].map(one) })),
     circles: [...st.circles].map(([key, c]) => ({ key, id: c.id, items: [...c.items.values()].map(one) })),
+    selection: st.selBox ? { on: st.selBox.on, frame: st.selBox.last ? JSON.parse(st.selBox.last) : null } : null,
+    vselection: st.vselBox ? { on: st.vselBox.on, frame: st.vselBox.last ? JSON.parse(st.vselBox.last) : null } : null,
     nest: st.vnest ? one({ item: st.vnest, layer: { id: "vnest", source: "wl-vertical" }, input: st.vscene?.source }) : null,
     canvases: [st.ctx?.canvasId ?? null, st.vctx?.canvasId ?? null],
     displays: Object.fromEntries(st.displays),
@@ -1976,19 +2181,42 @@ function prepareScene(scene) {
 }
 
 /**
- * OBS's mask filter needs a file: one per box shape (a circle for a square box, a pill for a longer one), written once
- * and shared by every round layer of that shape. Large, so its edge stays sharp when it's stretched over a whole canvas
- * (circleLayer.js).
+ * OBS's mask filter needs a file: one per box shape (a circle for a square box, a pill for a longer one), shared by
+ * every round layer of that shape. Large, so its edge stays sharp when it's stretched over a whole canvas
+ * (circleLayer.js). A file already there is kept only when it's exactly this image: older versions wrote masks OBS
+ * couldn't read, and a round layer drawn through one came out square. A new one is written beside it and moved into
+ * place, so OBS never reads half a file.
  */
 function roundMaskPath(aspect = 1) {
   const known = st.masks.get(aspect);
   if (known) return known;
   const dir = st.appData ? path.join(st.appData, "masks") : path.join(os.tmpdir(), "wl-masks");
   mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, `round-${aspect.toFixed(2)}.png`);
-  if (!existsSync(file)) writeFileSync(file, roundMaskPng(aspect, 1024));
+  const name = `round-${aspect.toFixed(2)}`;
+  const png = roundMaskPng(aspect, 1024);
+  let file = path.join(dir, `${name}.png`);
+  if (!sameFile(file, png)) {
+    const fresh = path.join(dir, `${name}-${process.pid}.png`);
+    writeFileSync(fresh, png);
+    try {
+      renameSync(fresh, file);
+    } catch (e) {
+      // The old one can't be replaced right now (another program has it open): this run uses its own copy.
+      log("source", "info", `circle mask: using ${path.basename(fresh)} (${e?.code ?? e?.message ?? e})`);
+      file = fresh;
+    }
+  }
   st.masks.set(aspect, file);
   return file;
+}
+
+/** The file holds exactly these bytes (false when there's no file). */
+function sameFile(file, buf) {
+  try {
+    return readFileSync(file).equals(buf);
+  } catch {
+    return false;
+  }
 }
 
 function dropFilters(id, input) {

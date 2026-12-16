@@ -10,12 +10,16 @@ function crc32(buf) {
   return ~c >>> 0;
 }
 
+/**
+ * One PNG chunk: the data's length, the type and the data, then the checksum of the type and the data, with nothing in
+ * between. (Four stray bytes before the checksum made every mask unreadable to OBS, so round layers came out square.)
+ */
 function chunk(type, data) {
   const body = Buffer.concat([Buffer.from(type), data]);
-  const out = Buffer.alloc(12 + body.length);
+  const out = Buffer.alloc(4 + body.length + 4);
   out.writeUInt32BE(data.length, 0);
   body.copy(out, 4);
-  out.writeUInt32BE(crc32(body), 8 + body.length);
+  out.writeUInt32BE(crc32(body), 4 + body.length);
   return out;
 }
 

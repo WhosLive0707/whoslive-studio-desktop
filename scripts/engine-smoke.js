@@ -3,7 +3,8 @@
 // window, streams with x264 (CI machines have no GPU encoder) to a stand-in relay on this machine for 8 seconds,
 // ends it the way Studio does, and checks with ffprobe that the relay got real H.264 + AAC in Matroska. Studio's
 // overlays: a see-through overlay page (overlayFeed.js, with a stand-in for Studio's compositor script) is on top, and
-// the stream's picture must show it over the scene. The vertical picture: streamed next to the main one for 90 s (past
+// the stream's picture must show it over the scene. A round layer (a camera bubble): OBS cuts its picture to a circle,
+// checked in a screenshot of the canvas. The vertical picture: streamed next to the main one for 90 s (past
 // the minute mark), both checked for picture and sound the whole way through, with no gap and no black. The output
 // window for TikTok LIVE Studio: OBS draws the vertical picture into it, it's listed for window capture, and it keeps
 // the picture while open. Record and
@@ -167,6 +168,97 @@ app.whenReady().then(async () => {
       step("20 scene switches on the real engine: sources parked and reused, no errors");
     }
 
+    // OBS's selection box in the main preview, as soon as Studio selects a layer, and never in the picture: here a game
+    // capture with nothing to capture (no game runs on this machine, so it's 0 x 0, as before a streamer's game is
+    // caught), over the scene's teal top-right quarter.
+    {
+      const before = engineErrors.length;
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const base = { canvas: { width: 1920, height: 1080, fps: 30 } };
+      const game = { id: "L-game", source: "game", x: 960, y: 0, w: 960, h: 540 };
+      const withGame = (selected) => ({ ...base, sources: [...sources, { id: "game", kind: "game" }], layers: [...layers, selected ? { ...game, selected: true } : game] });
+      // The canvas itself (what streams and recordings get), at the middle of the selected box.
+      const canvasAt = async () => {
+        const shot = (await client.post("describe", { shots: true })).shots?.main;
+        if (typeof shot !== "string" || shot.startsWith("failed")) return null;
+        const cpx = execFileSync(path.join(engineDir(), "ffmpeg.exe"), ["-v", "error", "-i", shot, "-vf", "scale=192:108", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+        rmSync(shot, { force: true });
+        return [...cpx.subarray((27 * 192 + 144) * 3, (27 * 192 + 144) * 3 + 3)];
+      };
+      // What the preview window shows: pixels of OBS's selection green (26, 230, 168), informational (a CI machine's
+      // window capture can differ from a streamer's PC).
+      const outlinePixels = async () => {
+        const src = (await desktopCapturer.getSources({ types: ["window"], thumbnailSize: win.getBounds() })).find((x) => x.id === win.getMediaSourceId());
+        if (!src) return null;
+        const bgra = src.thumbnail.toBitmap();
+        let n = 0;
+        for (let i = 0; i < bgra.length; i += 4) if (Math.abs(bgra[i + 2] - 26) < 12 && Math.abs(bgra[i + 1] - 230) < 12 && Math.abs(bgra[i] - 168) < 12) n++;
+        return n;
+      };
+      await client.call("setScene", withGame(false));
+      await sleep(1500);
+      const plain = await canvasAt();
+      const off = await outlinePixels();
+      await client.call("setScene", withGame(true));
+      await sleep(1500);
+      const sel = (await client.post("describe", {})).selection;
+      const picked = await canvasAt();
+      const on = await outlinePixels();
+      step(`selection box ${JSON.stringify(sel)}; canvas under it ${plain} before, ${picked} selected; preview pixels in OBS's selection green: ${off} before, ${on} selected`);
+      if (!sel?.on || sel.frame?.x !== 960 || sel.frame?.w !== 960 || sel.frame?.h !== 540) return fail(`the selection box isn't on the selected game capture: ${JSON.stringify(sel)}`);
+      if (picked && plain && !near(picked, plain)) return fail(`the selection box shows in the picture: ${plain} before, ${picked} selected`);
+      await client.call("setScene", withGame(false));
+      if ((await client.post("describe", {})).selection?.on) return fail("the selection box stayed after the layer was let go");
+      await client.call("setScene", { ...base, sources, layers });
+      const errs = engineErrors.slice(before);
+      if (errs.length) return fail(`selection box: ${errs.join(" | ")}`);
+      step("OBS's selection box: on the selected layer's frame even with no picture yet, never in the picture, no errors");
+    }
+
+    // A round layer (a camera bubble) on the real OBS: its picture cut to a circle by OBS's mask filter. When OBS
+    // couldn't read the mask image the bubble came out square, so the corner of the layer's box must show the scene
+    // behind it, and its middle and the top of the circle the picture. Checked in a screenshot of the canvas. The
+    // scene keeps the overlay page (browser pages aren't parked; the vertical checks below need it), not the display.
+    {
+      const dot = path.join(app.getPath("temp"), "whoslive-smoke-round.png");
+      execFileSync(path.join(engineDir(), "ffmpeg.exe"), ["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0xff00ff:s=256x256", "-frames:v", "1", dot]);
+      const before = engineErrors.length;
+      await client.call("setScene", {
+        canvas: { width: 1920, height: 1080, fps: 30 },
+        sources: [...sources, { id: "dot", kind: "image", file: dot, mask: "circle" }],
+        layers: [...layers.filter((l) => l.source !== "screen"), { id: "L-dot", source: "dot", x: 1300, y: 600, w: 400, h: 400, fit: "fill" }],
+      });
+      // The bubble shows once OBS has the image's size (the engine looks every half second).
+      let placed = null;
+      for (let i = 0; i < 50 && !placed; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+        placed = (await client.post("describe", {})).circles?.find((c) => c.items.some((it) => it.visible));
+      }
+      if (!placed) return fail("round layer: its picture never showed");
+      await new Promise((r) => setTimeout(r, 1000));
+      const shot = (await client.post("describe", { shots: true })).shots?.main;
+      if (typeof shot !== "string" || shot.startsWith("failed")) return fail(`round layer: no screenshot of the canvas (${shot})`);
+      const rpx = execFileSync(path.join(engineDir(), "ffmpeg.exe"), ["-v", "error", "-i", shot, "-vf", "scale=192:108", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+      const rat = (x, y) => [...rpx.subarray((y * 192 + x) * 3, (y * 192 + x) * 3 + 3)];
+      // In the 192 x 108 screenshot the box is x 130..170, y 60..100: middle (150, 80), the top of the circle (150, 62),
+      // the box's top-left corner (132, 62) (outside the circle), and the scene well away from it (20, 90).
+      step(`round layer: middle ${rat(150, 80)}, top of the circle ${rat(150, 62)}, corner of its box ${rat(132, 62)}, scene ${rat(20, 90)}`);
+      if (!near(rat(150, 80), [255, 0, 255])) return fail("round layer: its picture isn't in its box");
+      if (!near(rat(150, 62), [255, 0, 255])) return fail("round layer: the circle doesn't reach the top of its box");
+      if (!near(rat(132, 62), [0x18, 0xc2, 0xb4])) return fail("round layer: the corner of its box isn't cut off (OBS drew it square)");
+      if (!near(rat(20, 90), [0x18, 0xc2, 0xb4])) return fail("round layer: the scene behind it is missing");
+      const errs = engineErrors.slice(before);
+      if (errs.length) return fail(`round layer: ${errs.join(" | ")}`);
+      await client.call("setScene", { canvas: { width: 1920, height: 1080, fps: 30 }, sources, layers });
+      try {
+        rmSync(dot, { force: true });
+        rmSync(shot, { force: true });
+      } catch {
+        /* temp */
+      }
+      step("round layer: OBS cut the picture to a circle");
+    }
+
     // The vertical picture on the engine's second canvas: the main picture (with its overlay) in the middle box,
     // the main picture blurred and dimmed behind it, streamed to its own relay link.
     await client.call("setVerticalScene", {
@@ -185,6 +277,24 @@ app.whenReady().then(async () => {
       const spx = execFileSync(path.join(engineDir(), "ffmpeg.exe"), ["-v", "error", "-i", built.shots.vertical, "-vf", "scale=108:192", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
       const sat = (x, y) => [...spx.subarray((y * 108 + x) * 3, (y * 108 + x) * 3 + 3)];
       step(`vertical canvas (screenshot): box top-left ${sat(20, 70)}, box right ${sat(90, 70)}, backdrop ${sat(54, 20)}`);
+    }
+    // The vertical picture's picked layer: OBS's selection box goes on its frame on the vertical canvas (for the vertical
+    // preview), never in the picture, and goes when it's let go. The picture before and after must match.
+    {
+      const vlayers = (picked) => [
+        { id: "V-bg", source: "wl-program-blur", x: 0, y: 0, w: 1080, h: 1920, fit: "cover" },
+        { id: "V-main", source: "wl-program", x: 0, y: 656, w: 1080, h: 608, fit: "contain", ...(picked ? { selected: true } : {}) },
+      ];
+      const vsources = [{ id: "wl-program-blur", kind: "program-blur" }, { id: "wl-program", kind: "program" }];
+      const vcanvas = { width: 1080, height: 1920, fps: 30 };
+      await client.call("setVerticalScene", { canvas: vcanvas, sources: vsources, layers: vlayers(true) });
+      await new Promise((r) => setTimeout(r, 1000));
+      const vs = (await client.post("describe", {})).vselection;
+      step(`vertical selection box ${JSON.stringify(vs)}`);
+      if (!vs?.on || vs.frame?.y !== 656 || vs.frame?.w !== 1080 || vs.frame?.h !== 608) return fail(`the vertical selection box isn't on the picked layer: ${JSON.stringify(vs)}`);
+      await client.call("setVerticalScene", { canvas: vcanvas, sources: vsources, layers: vlayers(false) });
+      if ((await client.post("describe", {})).vselection?.on) return fail("the vertical selection box stayed after the layer was let go");
+      step("OBS's vertical selection box: on the picked layer's frame, gone when let go");
     }
     const vgot = { bytes: 0, chunks: [], ended: false };
     const vss = new WebSocketServer({ host: "127.0.0.1", port: 0 });

@@ -13,7 +13,8 @@ import { OverlayFeed } from "./engine/overlayFeed.js";
 import { OutputWindow } from "./outputWindow.js";
 import { insideFolder } from "./engine/recording.js";
 import { memoryReportOf, parseObsProcessCsv, scopedObsMemory } from "./obsMemory.js";
-import { studioFrameRate } from "./studioPace.js";
+import { watchQuiet } from "./studioPace.js";
+import { STUDIO_SELECTION_CSS } from "./selectionChrome.js";
 import { problemQuery, retryDelay, studioAnswered } from "./studioRetry.js";
 import { AUTOPLAY_FREE, DATA_DIR, UA_FALLBACK } from "./names.js";
 import { ObsReader } from "./obs.js";
@@ -21,7 +22,7 @@ import { kindOf, pickCaptureSource } from "./picker.js";
 import { promptText } from "./prompt.js";
 import { loadSettings, MAX_LOCAL_PAGES, saveSettings } from "./settings.js";
 import { parseSignInReturn, signInLink } from "./signIn.js";
-import { chromeIdentity, cleanStudioUrl, MENU_ACTIONS, openTarget, originOf, STUDIO_CHOICES, trustedOrigins } from "./studio.js";
+import { chromeIdentity, cleanStudioUrl, isBlank, MENU_ACTIONS, openTarget, originOf, STUDIO_CHOICES, trustedOrigins } from "./studio.js";
 import { UpdateBanner } from "./updateBanner.js";
 import { AppUpdates } from "./updates.js";
 import { createAppLog } from "./appLog.js";
@@ -75,10 +76,7 @@ const useEngine = () => engine ??= new EngineClient({
       appLog("engine-error", { stage, msg });
     }
   },
-  onLive: (live) => {
-    updates?.setLive(live);
-    applyStudioPace();
-  },
+  onLive: (live) => updates?.setLive(live),
   onPreview: () => banner?.place(),
   // How long OBS's browser source took to get ready ({ step: "overlay-files" | "overlay-engine", ms, ... }).
   onStartup: (s) => appLog("engine-startup", s),
@@ -469,18 +467,6 @@ async function memoryReport() {
   }
   return memoryReportOf(procs, obs, engine?.priority);
 }
-/** The Studio window's compositor. Full rate while setting up; low while the engine is live, and one frame a second
- *  when that window is minimized or hidden. Timers stay on: this page still forwards overlays while a game covers it. */
-function applyStudioPace() {
-  const w = win;
-  if (!w || w.isDestroyed()) return;
-  const fps = studioFrameRate({ live: !!engine?.streaming, minimized: w.isMinimized(), visible: w.isVisible() });
-  try {
-    w.webContents.setFrameRate(fps);
-  } catch {
-    /* closing */
-  }
-}
 function watch(wc) {
   wc.setWindowOpenHandler(({ url }) => {
     const where = openTarget(url, trusted);
@@ -500,6 +486,11 @@ function watch(wc) {
   wc.on("did-create-window", (child) => {
     watch(child.webContents);
     child.setMenuBarVisibility(false);
+    // Studio's pop-outs: its own address, or a blank window Studio itself fills.
+    watchQuiet(child, () => {
+      const at = child.webContents.getURL();
+      return isTrusted(at) || (isBlank(at) && !wc.isDestroyed() && isTrusted(wc.getURL()));
+    });
   });
   wc.on("will-prevent-unload", (e) => {
     const bw = BrowserWindow.fromWebContents(wc) ?? void 0;
@@ -549,10 +540,14 @@ function createWindow() {
   });
   if (settings.maximized) win.maximize();
   win.once("ready-to-show", () => win?.show());
-  for (const ev of ["minimize", "restore", "hide", "show"]) win.on(ev, () => applyStudioPace());
-  applyStudioPace();
   const wc = win.webContents;
+  // Behind a game, Studio's page holds its moving background and looping animations still (studioPace.js).
+  watchQuiet(win, () => isTrusted(wc.getURL()));
   watch(wc);
+  // OBS's preview draws the selection box itself; the page's own box would be a second border around it.
+  wc.on("dom-ready", () => {
+    if (isTrusted(wc.getURL())) void wc.insertCSS(STUDIO_SELECTION_CSS).catch(() => void 0);
+  });
   wc.on("did-fail-load", (_e, code, _desc, url, isMain) => {
     if (isMain && code !== -3 && isTrusted(url)) showProblem(0, studioUrl());
   });

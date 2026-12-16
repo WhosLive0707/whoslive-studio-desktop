@@ -33,6 +33,8 @@ class Input {
     this.outputFlags = /wasapi|dshow|browser|ffmpeg/.test(id) ? 3 : 1;
     this.width = id === "dshow_input" ? 1280 : 1920;
     this.height = id === "dshow_input" ? 720 : 1080;
+    // MOCK_NO_PICTURE=<OBS source types>: like a game capture that hasn't caught a game yet, 0 x 0.
+    if ((process.env.MOCK_NO_PICTURE || "").split(",").includes(id)) this.width = this.height = 0;
     this._volume = 1;
     this._muted = false;
     this._monitoring = 0;
@@ -95,6 +97,22 @@ class Item {
     this.deferred--;
     const { position, bounds, alignment, boundsType, scale, crop, visible, cropToBounds } = this;
     log.push(["transform", this.source.name, { position, bounds, alignment, boundsType, scale, crop, visible, cropToBounds }]);
+  }
+  // OBS's selection (what its preview draws a box around), logged as ["selected", source name, on].
+  get selected() {
+    return this._selected === true;
+  }
+  set selected(v) {
+    this._selected = v;
+    log.push(["selected", this.source.name, v]);
+  }
+  // The canvas an item is drawn on, logged as ["item-video", source name, vid].
+  get video() {
+    return this._video ?? null;
+  }
+  set video(v) {
+    this._video = v;
+    log.push(["item-video", this.source.name, v?.vid ?? null]);
   }
   remove() {
     this.scene.items = this.scene.items.filter((i) => i !== this);
@@ -290,7 +308,7 @@ module.exports = {
     OBS_settings_getInputAudioDevices: () => [{ id: "default", description: "Default" }, { id: "{0.0.1}.{mic}", description: "Shure MV7" }],
     OBS_settings_getOutputAudioDevices: () => [{ id: "default", description: "Default" }],
     OBS_content_createDisplay: (...a) => log.push(["display", a[1], a[4]?.vid ?? null, a[3]]),
-    OBS_content_setShouldDrawUI() {},
+    OBS_content_setShouldDrawUI: (n, on) => log.push(["draw-ui", n, on]),
     OBS_content_setPaddingSize: (n, px) => log.push(["padding", n, px]),
     OBS_content_setPaddingColor() {},
     OBS_content_moveDisplay: (n, x, y) => log.push(["move", n, x, y]),

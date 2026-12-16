@@ -4,11 +4,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, existsSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
+import { readPng } from "./fixtures/png.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const host = path.resolve(here, "../../dist/engine-host.cjs");
@@ -95,11 +96,12 @@ test("Studio drives OBS: scene, devices, mixer, preview, then a stream that reac
   await h.until(() => h.events.find((e) => e.event === "hello"));
   const init = await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
   assert.equal(init.ready, true);
-  assert.deepEqual(init.priority, { process: "AboveNormal", gpu: null });
+  // OBS's default priority while nothing is streamed or recorded: a game in front gets the processor as next to OBS.
+  assert.deepEqual(init.priority, { process: "Normal", gpu: null });
   assert.deepEqual(h.osnLog().find((e) => e[0] === "browser-hw"), ["browser-hw", true]);
-  assert.deepEqual(h.osnLog().find((e) => e[0] === "priority"), ["priority", "AboveNormal"]);
+  assert.deepEqual(h.osnLog().filter((e) => e[0] === "priority"), [["priority", "Normal"]]);
   assert.deepEqual(h.osnLog().find((e) => e[0] === "gpu-render"), ["gpu-render", true]);
-  const pri = await h.until(() => h.events.find((e) => e.event === "stats" && e.data.priority?.process === "AboveNormal"));
+  const pri = await h.until(() => h.events.find((e) => e.event === "stats" && e.data.priority?.process === "Normal"));
   assert.equal(pri.data.priority.gpu, null);
 
   const dev = await h.call("devices", {});
@@ -203,12 +205,20 @@ test("Studio drives OBS: scene, devices, mixer, preview, then a stream that reac
   await h.until(() => relay.got.bytes > 8000);
   assert.deepEqual([...relay.got.firstBytes], [0x1a, 0x45, 0xdf, 0xa3]); // the stream starts with its Matroska header
   assert.ok(h.events.some((e) => e.event === "relay" && e.data.type === "ready"));
+  // Live: Above Normal, so a busy game can't starve the encode (OBS's own setting for that).
+  const up = await h.until(() => h.events.find((e) => e.event === "stats" && e.data.live && e.data.priority?.process === "AboveNormal"), 4000);
+  assert.ok(up);
+  assert.deepEqual(h.osnLog().filter((e) => e[0] === "priority").map((e) => e[1]), ["Normal", "AboveNormal"]);
 
   await h.call("stopStream", {});
   const closed = await h.until(() => h.events.find((e) => e.event === "closed"), 6000);
   assert.equal(relay.got.ended, true);
   assert.equal(closed.data.code, 1000);
   assert.ok(h.osnLog().some((e) => e[0] === "stream-stop"));
+  // The stream ended: back to OBS's default, once.
+  const at = h.events.length;
+  await h.until(() => h.events.slice(at).find((e) => e.event === "stats" && e.data.priority?.process === "Normal"), 4000);
+  assert.deepEqual(h.osnLog().filter((e) => e[0] === "priority").map((e) => e[1]), ["Normal", "AboveNormal", "Normal"]);
 });
 
 test("a failed GPU encoder: the link closes for a reconnect, and the reconnect uses the next encoder", { skip }, async (t) => {
@@ -263,7 +273,7 @@ test("the vertical picture: its own canvas and layers, the main picture's copies
   const vDisplay = log.find((e) => e[0] === "display" && e[1] === "wl-preview-vertical");
   assert.ok(vDisplay, "the vertical preview display was made");
   assert.equal(vDisplay[3], false, "the vertical preview is drawn on top of the page too");
-  assert.deepEqual(log.find((e) => e[0] === "padding" && e[1] === "wl-preview-vertical"), ["padding", "wl-preview-vertical", 0], "no box drawn there, so no room");
+  assert.deepEqual(log.find((e) => e[0] === "padding" && e[1] === "wl-preview-vertical"), ["padding", "wl-preview-vertical", 2], "OBS draws its selection box there too, so room for it");
   assert.ok(vDisplay[2] !== null && vDisplay[2] !== mainVid && vDisplay[2] !== 1, "it draws the vertical canvas");
   assert.ok(log.some((e) => e[0] === "resize" && e[1] === "wl-preview-vertical" && e[2] === 270 && e[3] === 480));
   // Moving the tile moves it; hiding it parks it off screen; the main preview is a separate display.
@@ -629,6 +639,31 @@ test("a camera that's a rectangle in the main picture and a bubble in the vertic
   assert.ok(!after.some((e) => e[0] === "remove-item" && e[1] === "wl-cam" && e[2] === "wl-program"));
 });
 
+test("a round layer's mask an older version left, one OBS can't read, is replaced with one it can", { skip }, async (t) => {
+  const h = startHost();
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  const appData = mkdtempSync(path.join(tmpdir(), "wl-appdata-"));
+  const old = path.join(appData, "masks", "round-1.00.png");
+  mkdirSync(path.dirname(old), { recursive: true });
+  // As older versions wrote it: a PNG signature and header with four stray bytes where the checksum goes.
+  writeFileSync(old, Buffer.concat([Buffer.from("89504e470d0a1a0a0000000d49484452", "hex"), Buffer.alloc(13), Buffer.alloc(4), Buffer.from("aa6971de", "hex")]));
+  assert.throws(() => readPng(readFileSync(old)), "the old file is one OBS refuses");
+  await h.call("init", { dir: mock, appData, version: "test" });
+  await h.call("setScene", {
+    canvas: { width: 1920, height: 1080, fps: 60 },
+    sources: [{ id: "cam", kind: "camera", device: "Cam Link 4K:\\\\?\\usb#1", mask: "circle" }],
+    layers: [{ id: "L-cam", source: "cam", x: 1500, y: 700, w: 300, h: 300 }],
+  });
+  const mask = await h.until(() => h.osnLog().find((e) => e[0] === "filter-add" && e[1] === "wl-circle-m-L-cam-mask"));
+  assert.equal(mask[3].image_path, old, "the same file, rewritten");
+  const png = readPng(readFileSync(old));
+  assert.deepEqual([png.w, png.h], [1024, 1024]);
+  assert.equal(png.alpha(512, 512), 255, "inside the circle");
+  assert.equal(png.alpha(0, 0), 0, "the box's corner is cut off");
+  assert.deepEqual(readdirSync(path.dirname(old)), ["round-1.00.png"], "nothing left beside it");
+});
+
 test("a refused process priority does not stop the engine", { skip }, async (t) => {
   const h = startHost({ MOCK_PRIORITY_FAIL: "1" });
   t.after(() => h.child.kill());
@@ -978,4 +1013,154 @@ test("when Windows blocks the browser source, its overlays say they couldn't sta
   assert.equal(h.events.find((e) => e.event === "startup" && e.data.step === "overlay-engine").data.ok, false);
   // The rest of the setup is untouched.
   assert.ok(h.osnLog().some((e) => e[0] === "add-item" && e[1] === "wl-cam"));
+});
+
+test("the selected layer gets OBS's selection box on its frame, game capture with no picture yet and round layers too, never in the picture", { skip }, async (t) => {
+  // A game capture that hasn't caught a game yet is 0 x 0: OBS draws no box around such an item itself.
+  const h = startHost({ MOCK_NO_PICTURE: "game_capture" });
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  const pick = (id, s = scene()) => ({ ...s, layers: s.layers.map((l) => (l.id === id ? { ...l, selected: true } : l)) });
+  const box = () => h.osnLog().filter((e) => e[0] === "transform" && e[1] === "wl-selection-box").at(-1)?.[2];
+  const selected = () => h.osnLog().filter((e) => e[0] === "selected");
+
+  // Click the game capture: OBS's box goes on its frame at once.
+  await h.call("setScene", pick("L-game"));
+  let log = h.osnLog();
+  const made = log.filter((e) => e[0] === "input" && e[1] === "color_source_v3");
+  assert.equal(made.length, 1);
+  assert.equal(made[0][2], "wl-selection-box");
+  assert.equal(made[0][3].color, 0, "see-through");
+  assert.ok(log.some((e) => e[0] === "add-item" && e[1] === "wl-selection-box" && e[2] === "wl-program"));
+  assert.deepEqual(box(), {
+    position: { x: 0, y: 0 },
+    bounds: { x: 1920, y: 1080 },
+    alignment: 5,
+    boundsType: 1,
+    scale: { x: 1, y: 1 },
+    crop: { left: 0, top: 0, right: 0, bottom: 0 },
+    visible: false,
+    cropToBounds: false,
+  });
+  assert.deepEqual(selected(), [["selected", "wl-selection-box", true]], "only the stand-in is selected, never a layer's own item");
+
+  // Click the camera: the same box moves to it; nothing new is made.
+  await h.call("setScene", pick("L-cam", scene(1400)));
+  assert.deepEqual(box().position, { x: 1400, y: 700 });
+  assert.deepEqual(box().bounds, { x: 400, y: 360 });
+  assert.equal(box().visible, false);
+  log = h.osnLog();
+  assert.equal(log.filter((e) => e[0] === "input" && e[1] === "color_source_v3").length, 1);
+  assert.equal(log.filter((e) => e[0] === "add-item" && e[1] === "wl-selection-box").length, 1);
+  assert.deepEqual(selected(), [["selected", "wl-selection-box", true]]);
+
+  // Click off: the box goes away.
+  await h.call("setScene", scene(1400));
+  assert.deepEqual(selected().at(-1), ["selected", "wl-selection-box", false]);
+  assert.equal((await h.call("describe", {})).selection.on, false);
+
+  // A round camera: its box is the layer's frame, not the nested scene's.
+  await h.call("setScene", {
+    canvas: { width: 1920, height: 1080, fps: 60 },
+    sources: [{ id: "cam", kind: "camera", device: "Cam Link 4K:\\\\?\\usb#1", mask: "circle" }],
+    layers: [{ id: "L-cam", source: "cam", x: 100, y: 200, w: 640, h: 360, selected: true }],
+  });
+  assert.deepEqual(box().position, { x: 100, y: 200 });
+  assert.deepEqual(box().bounds, { x: 640, y: 360 });
+  assert.deepEqual(selected().at(-1), ["selected", "wl-selection-box", true]);
+  const d = await h.call("describe", {});
+  assert.deepEqual(d.selection, { on: true, frame: { x: 100, y: 200, w: 640, h: 360 } });
+  // The stand-in is never a layer of the picture.
+  assert.ok(!d.main.some((x) => x.source === "selection-box"));
+});
+
+test("the vertical picture's selected layer gets OBS's selection box in the vertical preview, never in the main one, the picture or the TikTok window", { skip }, async (t) => {
+  const h = startHost();
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  await h.call("setScene", scene());
+  await h.call("preview", { show: true, hwnd: new Uint8Array(8), rect: { x: 0, y: 0, width: 960, height: 540 } });
+  const vscene = (picked) => ({
+    canvas: { width: 1080, height: 1920, fps: 30 },
+    sources: [
+      { id: "wl-program", kind: "program" },
+      { id: "cam", kind: "camera", device: "Cam Link 4K:\\\\?\\usb#1" },
+    ],
+    layers: [
+      { id: "V-main", source: "wl-program", x: 0, y: 656, w: 1080, h: 608, fit: "contain", ...(picked === "V-main" ? { selected: true } : {}) },
+      { id: "V-cam", source: "cam", x: 40, y: 1300, w: 1000, h: 560, fit: "cover", ...(picked === "V-cam" ? { selected: true } : {}) },
+    ],
+  });
+  const NAME = "wl-vertical-selection-box";
+  const vbox = () => h.osnLog().filter((e) => e[0] === "transform" && e[1] === NAME).at(-1)?.[2];
+  const vsel = () => h.osnLog().filter((e) => e[0] === "selected" && e[1] === NAME);
+  await h.call("preview", { show: true, canvas: "vertical", hwnd: new Uint8Array(8), rect: { x: 1000, y: 20, width: 270, height: 480 } });
+  await h.call("setVerticalScene", vscene(null));
+  let log = h.osnLog();
+  // Both previews draw OBS's editing UI, with room for its box. Nothing is picked yet: no stand-in.
+  assert.deepEqual(log.filter((e) => e[0] === "draw-ui").map((e) => [e[1], e[2]]), [["wl-preview", true], ["wl-preview-vertical", true]]);
+  assert.deepEqual(log.find((e) => e[0] === "padding" && e[1] === "wl-preview-vertical"), ["padding", "wl-preview-vertical", 2]);
+  assert.ok(!log.some((e) => e[0] === "input" && e[2] === NAME));
+  assert.equal((await h.call("describe", {})).vselection, null);
+  const vVid = log.find((e) => e[0] === "display" && e[1] === "wl-preview-vertical")[2];
+  const mainVid = log.find((e) => e[0] === "display" && e[1] === "wl-preview")[2];
+  assert.ok(vVid !== null && vVid !== mainVid);
+
+  // The camera is picked in the vertical preview: OBS's box goes on its frame, on the vertical canvas.
+  await h.call("setVerticalScene", vscene("V-cam"));
+  log = h.osnLog();
+  const made = log.filter((e) => e[0] === "input" && e[1] === "color_source_v3" && e[2] === NAME);
+  assert.equal(made.length, 1);
+  assert.equal(made[0][3].color, 0, "see-through");
+  assert.ok(log.some((e) => e[0] === "add-item" && e[1] === NAME && e[2] === "wl-program"), "in the scene OBS draws boxes for");
+  assert.deepEqual(log.filter((e) => e[0] === "item-video" && e[1] === NAME), [["item-video", NAME, vVid]], "on the vertical canvas, so only the vertical preview draws it");
+  assert.deepEqual(vbox(), {
+    position: { x: 40, y: 1300 },
+    bounds: { x: 1000, y: 560 },
+    alignment: 5,
+    boundsType: 1,
+    scale: { x: 1, y: 1 },
+    crop: { left: 0, top: 0, right: 0, bottom: 0 },
+    visible: false,
+    cropToBounds: false,
+  });
+  assert.deepEqual(vsel(), [["selected", NAME, true]]);
+  // Only the stand-in is selected: never a layer's own item, and the main picture's box stays off.
+  assert.deepEqual(log.filter((e) => e[0] === "selected" && e[2] === true).map((e) => e[1]), [NAME]);
+  assert.deepEqual((await h.call("describe", {})).vselection, { on: true, frame: { x: 40, y: 1300, w: 1000, h: 560 } });
+
+  // Another layer is picked: the same stand-in moves to it; nothing new is made.
+  await h.call("setVerticalScene", vscene("V-main"));
+  assert.deepEqual(vbox().position, { x: 0, y: 656 });
+  assert.deepEqual(vbox().bounds, { x: 1080, y: 608 });
+  assert.equal(h.osnLog().filter((e) => e[0] === "input" && e[2] === NAME).length, 1);
+  assert.deepEqual(vsel(), [["selected", NAME, true]]);
+
+  // Clicked off: the box goes away.
+  await h.call("setVerticalScene", vscene(null));
+  assert.deepEqual(vsel().at(-1), ["selected", NAME, false]);
+  assert.equal((await h.call("describe", {})).vselection.on, false);
+
+  // The TikTok output window shows the vertical picture with no editing UI at all.
+  await h.call("outputWindow", { show: true, hwnd: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]), rect: { x: 0, y: 0, width: 540, height: 960 } });
+  assert.deepEqual(h.osnLog().filter((e) => e[0] === "draw-ui" && e[1] === "wl-output-vertical").map((e) => e[2]), [false]);
+  await h.call("outputWindow", { show: false });
+
+  // The vertical picture goes while a layer is picked: its stand-in goes before its canvas.
+  await h.call("setVerticalScene", vscene("V-cam"));
+  await h.call("setVerticalScene", { off: true });
+  log = h.osnLog();
+  const standInGone = log.findLastIndex((e) => e[0] === "remove-item" && e[1] === NAME);
+  const canvasGone = log.findLastIndex((e) => e[0] === "video-destroy");
+  assert.ok(standInGone >= 0 && standInGone < canvasGone, "the stand-in goes, then its canvas");
+  assert.ok(log.some((e) => e[0] === "release" && e[1] === NAME));
+  assert.equal((await h.call("describe", {})).vselection, null);
+  // Back again and picked: a fresh stand-in on the new canvas.
+  await h.call("setVerticalScene", vscene("V-cam"));
+  log = h.osnLog();
+  const newVid = log.filter((e) => e[0] === "display" && e[1] === "wl-preview-vertical").at(-1)[2];
+  assert.deepEqual(log.filter((e) => e[0] === "item-video" && e[1] === NAME).at(-1), ["item-video", NAME, newVid]);
+  assert.deepEqual(vsel().at(-1), ["selected", NAME, true]);
 });

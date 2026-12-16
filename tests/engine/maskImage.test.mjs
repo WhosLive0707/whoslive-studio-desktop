@@ -1,21 +1,33 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { inflateSync } from "node:zlib";
 import { circlePng, roundAspect, roundMaskPng } from "../../src/engine/maskImage.js";
+import { readPng } from "./fixtures/png.mjs";
 
-/** A PNG's alpha at (x, y), unpacked. */
-function alphaOf(png) {
-  const w = png.readUInt32BE(16);
-  const idat = png.indexOf(Buffer.from("IDAT"));
-  const len = png.readUInt32BE(idat - 4);
-  const raw = inflateSync(png.subarray(idat + 4, idat + 4 + len));
-  return (x, y) => raw[y * (w * 4 + 1) + 1 + x * 4 + 3];
-}
+/** A mask's alpha at (x, y), read the way OBS reads the file. */
+const alphaOf = (png) => readPng(png).alpha;
+
+test("every mask is a PNG OBS can read: each chunk's length and checksum right, nothing in between", () => {
+  for (const [what, png] of [
+    ["circle", roundMaskPng(1, 64)],
+    ["wide pill", roundMaskPng(1.78, 64)],
+    ["tall pill", roundMaskPng(0.56, 64)],
+    ["full size", roundMaskPng(1, 1024)],
+    ["circlePng", circlePng(32)],
+  ]) {
+    assert.doesNotThrow(() => readPng(png), what);
+  }
+  // The checks catch what made round layers square: four stray bytes before a chunk's checksum.
+  const good = roundMaskPng(1, 64);
+  const ihdrEnd = 8 + 8 + 13;
+  const broken = Buffer.concat([good.subarray(0, ihdrEnd), Buffer.alloc(4), good.subarray(ihdrEnd)]);
+  assert.throws(() => readPng(broken));
+});
 
 test("a round layer's mask: a circle for a square box, smooth at the edge", () => {
   const png = roundMaskPng(1, 64);
-  assert.equal(png.readUInt32BE(16), 64);
-  assert.equal(png.readUInt32BE(20), 64);
+  const { w, h } = readPng(png);
+  assert.equal(w, 64);
+  assert.equal(h, 64);
   const a = alphaOf(png);
   assert.equal(a(32, 32), 255);
   assert.equal(a(0, 0), 0);
@@ -52,15 +64,9 @@ test("box shapes are kept to two decimals, so a resize doesn't make a new image 
 });
 
 test("the circle mask is a square transparent PNG", () => {
-  const png = circlePng(32);
-  assert.equal(png.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
-  assert.equal(png.readUInt32BE(16), 32);
-  assert.equal(png.readUInt32BE(20), 32);
-  const idat = png.indexOf(Buffer.from("IDAT"));
-  const len = png.readUInt32BE(idat - 4);
-  const raw = inflateSync(png.subarray(idat + 4, idat + 4 + len));
-  const row = 32 * 4 + 1;
-  const at = (x, y) => raw[y * row + 1 + x * 4 + 3];
-  assert.equal(at(16, 16), 255);
-  assert.equal(at(0, 0), 0);
+  const { w, h, alpha } = readPng(circlePng(32));
+  assert.equal(w, 32);
+  assert.equal(h, 32);
+  assert.equal(alpha(16, 16), 255);
+  assert.equal(alpha(0, 0), 0);
 });
