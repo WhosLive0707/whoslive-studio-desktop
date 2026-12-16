@@ -200,7 +200,7 @@ engine.capabilities = {
   maxOverlayPlanes: 2,   // please send at most two overlay browser sources per canvas
   overlayIdleFps: true,  // the app already slows idle overlay pages; nothing to send
   record: true,          // Record: OBS records the main picture (see below)
-  clips: true,           // Clip: OBS's replay buffer while live (see below)
+  clips: false,          // Clip: off for now (see below)
   outputWindow: true,    // the vertical picture in its own window, for TikTok LIVE Studio (see below)
 }
 ```
@@ -258,6 +258,7 @@ await engine.showFile(c.file);          // File Explorer on that file (only file
 - Pressing Record while OBS is already recording (Studio reloaded mid-recording) gives that recording back: `{ ok: true, already: true, startedAt }`, so the timer and Stop still work. A second recording never starts.
 - While recording, the picture keeps one size: a stream that starts mid-recording goes out at the recording's size instead of scaling the canvas, and a canvas change from Studio waits until both have ended.
 - Closing Studio or quitting the app finishes the file first.
+- **Clip is off for now** (`capabilities.clips` is `false`, `CLIPS_ON` in `src/engine/host.js`): when the link to the relay dropped mid-stream, tearing down its replay buffer before the stream output stopped could hang OBS, freezing the engine while Studio still showed LIVE. It comes back once that teardown is safe. Until then no replay buffer runs and `clip()` throws.
 - **Clip** saves the last 30 seconds of the main stream. It runs on the stream's own encoder (no second encode) from the moment the stream is open until it ends, so it exists only while live. Pressing it twice before the file is written gives one clip.
 - Events: `recording` `{ state: "started", encoder, startedAt }` and `{ state: "stopped", file, seconds, error? }` on every start and stop, including one OBS made on its own (a full disk, a failed encoder). Show the result from this event, not from `stop()`, so it shows once. A stop with nothing recording (the engine restarted after a crash) still sends one, with `file: ""`. After a `crashed` event, an app recording is over: what OBS wrote is in the folder. `clips` `{ ready: true, seconds: 30 }` when Clip can be used and `{ ready: false }` when it can't (the stream ended or reconnects).
 - A recording whose encoder fails says so in `error`, keeps what was recorded, and the next recording uses the next encoder. The stream keeps its own encoder choice.
