@@ -1,14 +1,17 @@
 import { BrowserWindow, ipcMain } from "electron";
 import { randomUUID } from "node:crypto";
-import { captionPad, placeUpdateNotice } from "./updatePlace.js";
+import { captionPad, placeCenterNotice, placeUpdateNotice } from "./updatePlace.js";
 
 const NOTICE_H = 26;
+/** The restart popup in the middle: its size comes from its page, within these. */
+const POPUP_MAX = { width: 520, height: 320 };
 
 /**
- * A small window owned by Studio's window, sitting in its title bar.
- * It is not Studio's page, so it shows on whatever address is loaded (and on the offline page), and it is not an
- * OBS source: the stream is the engine's scene, and this window is never handed to it. While a picture is live the
- * Restart button stays disabled; Later only hides the notice (the update still installs on the next quit).
+ * A small window owned by Studio's window: a line in its title bar (downloading, or ready while live), or the
+ * restart popup in the middle of its page (ready, nothing live). It is not Studio's page, so it shows on whatever
+ * address is loaded (and on the offline page), and it is not an OBS source: the stream is the engine's scene, and
+ * this window is never handed to it. It never takes focus from Studio or a game. While a picture is live Restart
+ * stays disabled; Later only puts the popup off (the update still installs on the next quit).
  */
 export class UpdateBanner {
   constructor(parent, opt) {
@@ -22,6 +25,8 @@ export class UpdateBanner {
     this.model = null;
     this.size = null;
     this.win = null;
+    /** "bar" (title bar) or "center" (popup): the window is made for one of them. */
+    this.layout = "bar";
     this.loaded = false;
     this.dead = false;
   }
@@ -38,6 +43,13 @@ export class UpdateBanner {
       if (this.win && !this.win.isDestroyed()) this.win.hide();
       return;
     }
+    const layout = model.layout === "center" ? "center" : "bar";
+    if (layout !== this.layout) {
+      // A title-bar line and a popup are different windows (corners, shadow): the old one goes.
+      this.drop();
+      this.layout = layout;
+      this.size = null;
+    }
     this.ensure();
     if (this.loaded) this.send();
   }
@@ -48,12 +60,10 @@ export class UpdateBanner {
     const win = this.win;
     if (!win || win.isDestroyed() || !this.size || !parent || parent.isDestroyed() || !this.model) return;
     try {
-      const rect = placeUpdateNotice(
-        { window: parent.getBounds(), content: parent.getContentBounds(), fullScreen: parent.isFullScreen() },
-        this.size,
-        this.opt.previews?.() ?? [],
-        { captionPad: captionPad() }
-      );
+      const frame = { window: parent.getBounds(), content: parent.getContentBounds(), fullScreen: parent.isFullScreen() };
+      const rect = this.layout === "center"
+        ? placeCenterNotice(frame, this.size)
+        : placeUpdateNotice(frame, this.size, this.opt.previews?.() ?? [], { captionPad: captionPad() });
       win.setBounds(rect);
     } catch {
       /* the window is closing */
@@ -63,12 +73,19 @@ export class UpdateBanner {
   destroy() {
     if (this.dead) return;
     this.dead = true;
+    this.drop();
+  }
+
+  /** The notice window and its listeners go (a new one is made on the next render). */
+  drop() {
     try { this.unlisten?.(); } catch { /* parent already gone */ }
+    this.unlisten = null;
     ipcMain.removeAllListeners(this.restartCh);
     ipcMain.removeAllListeners(this.laterCh);
     ipcMain.removeAllListeners(this.sizeCh);
     const win = this.win;
     this.win = null;
+    this.loaded = false;
     if (win && !win.isDestroyed()) win.destroy();
   }
 
@@ -78,13 +95,14 @@ export class UpdateBanner {
     ipcMain.removeAllListeners(this.laterCh);
     ipcMain.removeAllListeners(this.sizeCh);
     const parent = this.parent;
+    const popup = this.layout === "center";
     const win = new BrowserWindow({
       parent,
-      width: 280,
-      height: NOTICE_H,
+      width: popup ? 380 : 280,
+      height: popup ? 150 : NOTICE_H,
       frame: false,
       thickFrame: false,
-      roundedCorners: false,
+      roundedCorners: popup,
       resizable: false,
       movable: false,
       minimizable: false,
@@ -93,7 +111,7 @@ export class UpdateBanner {
       closable: false,
       skipTaskbar: true,
       show: false,
-      hasShadow: false,
+      hasShadow: popup,
       backgroundColor: "#0d1420",
       autoHideMenuBar: true,
       webPreferences: {
@@ -120,8 +138,14 @@ export class UpdateBanner {
     });
     ipcMain.on(this.sizeCh, (e, raw) => {
       if (!mine(e) || !this.model) return;
-      const width = Math.max(80, Math.min(840, Math.ceil(Number(raw?.w)) || 280));
-      this.size = { width, height: NOTICE_H };
+      if (this.layout === "center") {
+        const width = Math.max(200, Math.min(POPUP_MAX.width, Math.ceil(Number(raw?.w)) || 380));
+        const height = Math.max(80, Math.min(POPUP_MAX.height, Math.ceil(Number(raw?.h)) || 150));
+        this.size = { width, height };
+      } else {
+        const width = Math.max(80, Math.min(840, Math.ceil(Number(raw?.w)) || 280));
+        this.size = { width, height: NOTICE_H };
+      }
       this.place();
       if (!win.isDestroyed() && !win.isVisible()) win.showInactive();
     });
