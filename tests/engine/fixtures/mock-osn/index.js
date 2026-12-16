@@ -106,6 +106,14 @@ class Item {
     this._selected = v;
     log.push(["selected", this.source.name, v]);
   }
+  // The canvas an item is drawn on, logged as ["item-video", source name, vid].
+  get video() {
+    return this._video ?? null;
+  }
+  set video(v) {
+    this._video = v;
+    log.push(["item-video", this.source.name, v?.vid ?? null]);
+  }
   remove() {
     this.scene.items = this.scene.items.filter((i) => i !== this);
     log.push(["remove-item", this.source.name, this.scene.name]);
@@ -300,7 +308,7 @@ module.exports = {
     OBS_settings_getInputAudioDevices: () => [{ id: "default", description: "Default" }, { id: "{0.0.1}.{mic}", description: "Shure MV7" }],
     OBS_settings_getOutputAudioDevices: () => [{ id: "default", description: "Default" }],
     OBS_content_createDisplay: (...a) => log.push(["display", a[1], a[4]?.vid ?? null, a[3]]),
-    OBS_content_setShouldDrawUI() {},
+    OBS_content_setShouldDrawUI: (n, on) => log.push(["draw-ui", n, on]),
     OBS_content_setPaddingSize: (n, px) => log.push(["padding", n, px]),
     OBS_content_setPaddingColor() {},
     OBS_content_moveDisplay: (n, x, y) => log.push(["move", n, x, y]),
