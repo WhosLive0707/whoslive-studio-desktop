@@ -273,7 +273,7 @@ test("the vertical picture: its own canvas and layers, the main picture's copies
   const vDisplay = log.find((e) => e[0] === "display" && e[1] === "wl-preview-vertical");
   assert.ok(vDisplay, "the vertical preview display was made");
   assert.equal(vDisplay[3], false, "the vertical preview is drawn on top of the page too");
-  assert.deepEqual(log.find((e) => e[0] === "padding" && e[1] === "wl-preview-vertical"), ["padding", "wl-preview-vertical", 0], "no box drawn there, so no room");
+  assert.deepEqual(log.find((e) => e[0] === "padding" && e[1] === "wl-preview-vertical"), ["padding", "wl-preview-vertical", 2], "OBS draws its selection box there too, so room for it");
   assert.ok(vDisplay[2] !== null && vDisplay[2] !== mainVid && vDisplay[2] !== 1, "it draws the vertical canvas");
   assert.ok(log.some((e) => e[0] === "resize" && e[1] === "wl-preview-vertical" && e[2] === 270 && e[3] === 480));
   // Moving the tile moves it; hiding it parks it off screen; the main preview is a separate display.
@@ -1091,4 +1091,94 @@ test("the selected layer gets OBS's selection box on its frame, game capture wit
   assert.deepEqual(d.selection, { on: true, frame: { x: 100, y: 200, w: 640, h: 360 } });
   // The stand-in is never a layer of the picture.
   assert.ok(!d.main.some((x) => x.source === "selection-box"));
+});
+
+test("the vertical picture's selected layer gets OBS's selection box in the vertical preview, never in the main one, the picture or the TikTok window", { skip }, async (t) => {
+  const h = startHost();
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  await h.call("setScene", scene());
+  await h.call("preview", { show: true, hwnd: new Uint8Array(8), rect: { x: 0, y: 0, width: 960, height: 540 } });
+  const vscene = (picked) => ({
+    canvas: { width: 1080, height: 1920, fps: 30 },
+    sources: [
+      { id: "wl-program", kind: "program" },
+      { id: "cam", kind: "camera", device: "Cam Link 4K:\\\\?\\usb#1" },
+    ],
+    layers: [
+      { id: "V-main", source: "wl-program", x: 0, y: 656, w: 1080, h: 608, fit: "contain", ...(picked === "V-main" ? { selected: true } : {}) },
+      { id: "V-cam", source: "cam", x: 40, y: 1300, w: 1000, h: 560, fit: "cover", ...(picked === "V-cam" ? { selected: true } : {}) },
+    ],
+  });
+  const NAME = "wl-vertical-selection-box";
+  const vbox = () => h.osnLog().filter((e) => e[0] === "transform" && e[1] === NAME).at(-1)?.[2];
+  const vsel = () => h.osnLog().filter((e) => e[0] === "selected" && e[1] === NAME);
+  await h.call("preview", { show: true, canvas: "vertical", hwnd: new Uint8Array(8), rect: { x: 1000, y: 20, width: 270, height: 480 } });
+  await h.call("setVerticalScene", vscene(null));
+  let log = h.osnLog();
+  // Both previews draw OBS's editing UI, with room for its box. Nothing is picked yet: no stand-in.
+  assert.deepEqual(log.filter((e) => e[0] === "draw-ui").map((e) => [e[1], e[2]]), [["wl-preview", true], ["wl-preview-vertical", true]]);
+  assert.deepEqual(log.find((e) => e[0] === "padding" && e[1] === "wl-preview-vertical"), ["padding", "wl-preview-vertical", 2]);
+  assert.ok(!log.some((e) => e[0] === "input" && e[2] === NAME));
+  assert.equal((await h.call("describe", {})).vselection, null);
+  const vVid = log.find((e) => e[0] === "display" && e[1] === "wl-preview-vertical")[2];
+  const mainVid = log.find((e) => e[0] === "display" && e[1] === "wl-preview")[2];
+  assert.ok(vVid !== null && vVid !== mainVid);
+
+  // The camera is picked in the vertical preview: OBS's box goes on its frame, on the vertical canvas.
+  await h.call("setVerticalScene", vscene("V-cam"));
+  log = h.osnLog();
+  const made = log.filter((e) => e[0] === "input" && e[1] === "color_source_v3" && e[2] === NAME);
+  assert.equal(made.length, 1);
+  assert.equal(made[0][3].color, 0, "see-through");
+  assert.ok(log.some((e) => e[0] === "add-item" && e[1] === NAME && e[2] === "wl-program"), "in the scene OBS draws boxes for");
+  assert.deepEqual(log.filter((e) => e[0] === "item-video" && e[1] === NAME), [["item-video", NAME, vVid]], "on the vertical canvas, so only the vertical preview draws it");
+  assert.deepEqual(vbox(), {
+    position: { x: 40, y: 1300 },
+    bounds: { x: 1000, y: 560 },
+    alignment: 5,
+    boundsType: 1,
+    scale: { x: 1, y: 1 },
+    crop: { left: 0, top: 0, right: 0, bottom: 0 },
+    visible: false,
+    cropToBounds: false,
+  });
+  assert.deepEqual(vsel(), [["selected", NAME, true]]);
+  // Only the stand-in is selected: never a layer's own item, and the main picture's box stays off.
+  assert.deepEqual(log.filter((e) => e[0] === "selected" && e[2] === true).map((e) => e[1]), [NAME]);
+  assert.deepEqual((await h.call("describe", {})).vselection, { on: true, frame: { x: 40, y: 1300, w: 1000, h: 560 } });
+
+  // Another layer is picked: the same stand-in moves to it; nothing new is made.
+  await h.call("setVerticalScene", vscene("V-main"));
+  assert.deepEqual(vbox().position, { x: 0, y: 656 });
+  assert.deepEqual(vbox().bounds, { x: 1080, y: 608 });
+  assert.equal(h.osnLog().filter((e) => e[0] === "input" && e[2] === NAME).length, 1);
+  assert.deepEqual(vsel(), [["selected", NAME, true]]);
+
+  // Clicked off: the box goes away.
+  await h.call("setVerticalScene", vscene(null));
+  assert.deepEqual(vsel().at(-1), ["selected", NAME, false]);
+  assert.equal((await h.call("describe", {})).vselection.on, false);
+
+  // The TikTok output window shows the vertical picture with no editing UI at all.
+  await h.call("outputWindow", { show: true, hwnd: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]), rect: { x: 0, y: 0, width: 540, height: 960 } });
+  assert.deepEqual(h.osnLog().filter((e) => e[0] === "draw-ui" && e[1] === "wl-output-vertical").map((e) => e[2]), [false]);
+  await h.call("outputWindow", { show: false });
+
+  // The vertical picture goes while a layer is picked: its stand-in goes before its canvas.
+  await h.call("setVerticalScene", vscene("V-cam"));
+  await h.call("setVerticalScene", { off: true });
+  log = h.osnLog();
+  const standInGone = log.findLastIndex((e) => e[0] === "remove-item" && e[1] === NAME);
+  const canvasGone = log.findLastIndex((e) => e[0] === "video-destroy");
+  assert.ok(standInGone >= 0 && standInGone < canvasGone, "the stand-in goes, then its canvas");
+  assert.ok(log.some((e) => e[0] === "release" && e[1] === NAME));
+  assert.equal((await h.call("describe", {})).vselection, null);
+  // Back again and picked: a fresh stand-in on the new canvas.
+  await h.call("setVerticalScene", vscene("V-cam"));
+  log = h.osnLog();
+  const newVid = log.filter((e) => e[0] === "display" && e[1] === "wl-preview-vertical").at(-1)[2];
+  assert.deepEqual(log.filter((e) => e[0] === "item-video" && e[1] === NAME).at(-1), ["item-video", NAME, newVid]);
+  assert.deepEqual(vsel().at(-1), ["selected", NAME, true]);
 });
