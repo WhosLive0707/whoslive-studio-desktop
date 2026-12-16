@@ -20,3 +20,15 @@ button {
 }
 button.main { border: 0; background: linear-gradient(90deg, #0077cf, #00e5b0); color: #fff; }
 button:disabled { opacity: 0.45; cursor: default; }
+.actions { display: contents; }
+
+/* The restart popup in the middle of Studio (a downloaded update, nothing live). */
+#bar[data-layout="center"] {
+  flex-direction: column; align-items: stretch; gap: 6px; height: auto; width: 380px; padding: 18px 20px 16px;
+  font-size: 13px; line-height: 1.4; white-space: normal;
+}
+#bar[data-layout="center"]::before { display: none; }
+#bar[data-layout="center"] #title { font-size: 16px; font-weight: 700; color: #fff; }
+#bar[data-layout="center"] #text { color: #aab6c5; }
+#bar[data-layout="center"] .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+#bar[data-layout="center"] button { height: 32px; padding: 0 18px; font-size: 13px; }
