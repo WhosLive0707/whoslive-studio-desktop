@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { captionPad, placeUpdateNotice } from "../../src/updatePlace.js";
+import { captionPad, placeCenterNotice, placeUpdateNotice } from "../../src/updatePlace.js";
 
 const frame = {
   window: { x: 10, y: 20, width: 1600, height: 932 },
@@ -39,4 +39,10 @@ test("caption clearance is the Windows buttons, and the left side on macOS", () 
   assert.equal(captionPad("win32"), 156);
   assert.equal(captionPad("linux"), 156);
   assert.equal(captionPad("darwin"), 12);
+});
+
+test("the restart popup sits in the middle of Studio's page, and never past its edges", () => {
+  assert.deepEqual(placeCenterNotice(frame, { width: 380.4, height: 150 }), { x: 620, y: 427, width: 381, height: 150 });
+  const small = { ...frame, content: { x: 0, y: 30, width: 300, height: 100 } };
+  assert.deepEqual(placeCenterNotice(small, { width: 380, height: 150 }), { x: 0, y: 30, width: 300, height: 100 });
 });
