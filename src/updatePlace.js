@@ -62,3 +62,19 @@ export function placeUpdateNotice(frame, size, previews, opt = {}) {
   }
   return { ...best, width, height };
 }
+
+/**
+ * Screen rectangle (DIP) for the restart popup: the middle of Studio's page (its content bounds), kept inside it.
+ * It only shows while nothing is live, so it may cover the preview.
+ */
+export function placeCenterNotice(frame, size) {
+  const cb = frame.content;
+  const width = Math.max(1, Math.min(Math.ceil(size.width), cb.width));
+  const height = Math.max(1, Math.min(Math.ceil(size.height), cb.height));
+  return {
+    x: Math.round(cb.x + (cb.width - width) / 2),
+    y: Math.round(cb.y + (cb.height - height) / 2),
+    width,
+    height,
+  };
+}
