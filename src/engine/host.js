@@ -81,6 +81,8 @@ const st = {
   sizes: new Map(), // studio id -> { width, height }
   // The selected layer's box in the main preview (syncSelectionBox): { input, item, on, last }, made on the first selection.
   selBox: null,
+  // The same for the vertical picture's preview (syncVerticalSelectionBox), made on the first vertical selection.
+  vselBox: null,
   factors: new Map(), // layer id -> current Scale to sound factor
   displays: new Map(), // "main" | "vertical" | "output" -> preview display name
   // Where Studio wants each picture's preview ({ hwnd, rect, show }): the vertical one is made once its canvas exists.
@@ -653,6 +655,7 @@ function setVerticalScene(scene) {
   st.vplan = next;
   if (syncLayers(vCol(), next.layers)) changed = true;
   if (syncPrograms()) changed = true;
+  syncVerticalSelectionBox();
   // Studio's vertical preview tile and the output window, asked for before the canvas existed (or after it was
   // recreated), show it now.
   for (const c of ["vertical", "output"]) {
@@ -668,9 +671,11 @@ function setVerticalScene(scene) {
 
 /** The vertical picture goes: its items, its program copies, its nested scene and canvas. */
 function dropVertical() {
-  // Its previews go before its canvas (a display must never outlive the video context it draws).
+  // Its previews go before its canvas (a display must never outlive the video context it draws), and so does the
+  // stand-in for its selection box (an item on that canvas).
   dropDisplay("vertical");
   dropDisplay("output");
+  dropVerticalSelectionBox();
   for (const [lid] of [...st.vitems]) removeItemFrom(st.vitems, lid);
   dropCircles("vertical");
   for (const p of st.progs.values()) for (const [lid] of [...p.items]) removeItemFrom(p.items, lid);
@@ -1054,6 +1059,102 @@ function dropSelectionBox() {
 }
 
 /**
+ * The vertical picture's selected layer: OBS draws the same selection box and handles in the vertical preview, as in
+ * OBS, around a stand-in of its own on the layer's frame (vertical canvas pixels). OBS draws boxes only for the scene on
+ * its output channel (the main scene) and, in each preview, only around items on that preview's canvas: so the stand-in
+ * sits in the main scene, beside the nested vertical scene, on the vertical canvas. Like the main one it is a
+ * see-through color that is never shown, so nothing of it reaches either picture, a stream, a recording or the TikTok
+ * output window (whose preview draws no editing UI).
+ */
+function syncVerticalSelectionBox() {
+  const osn = st.osn;
+  if (!osn || !st.scene || !st.vctx) return;
+  const layer = st.vplan?.layers.find((l) => l.selected && l.visible !== false) ?? null;
+  let box = st.vselBox;
+  if (!layer) {
+    if (box?.on) {
+      try {
+        box.item.selected = false;
+      } catch {
+        /* gone with OBS */
+      }
+      box.on = false;
+    }
+    return;
+  }
+  if (!box) {
+    let input = null;
+    let item = null;
+    try {
+      input = osn.InputFactory.create("color_source_v3", obsName("vertical-selection-box"), { color: 0, width: 16, height: 16 });
+      item = st.scene.add(input);
+      item.visible = false;
+      // On the vertical canvas or not at all: on the main one OBS would draw this box in the main preview.
+      item.video = st.vctx;
+      box = st.vselBox = { input, item, on: false, last: "" };
+    } catch (e) {
+      try {
+        item?.remove();
+      } catch {
+        /* never added */
+      }
+      try {
+        input?.release();
+      } catch {
+        /* never made */
+      }
+      log("preview", "error", `vertical selection box: ${e?.message ?? e}`);
+      return;
+    }
+  }
+  const frame = { x: layer.x, y: layer.y, w: Math.max(1, layer.w), h: Math.max(1, layer.h) };
+  const key = JSON.stringify(frame);
+  try {
+    if (key !== box.last) {
+      const item = box.item;
+      item.deferUpdateBegin();
+      try {
+        item.alignment = ALIGN.left | ALIGN.top;
+        item.boundsType = BOUNDS.stretch;
+        item.bounds = { x: frame.w, y: frame.h };
+        item.boundsAlignment = ALIGN.center;
+        item.cropToBounds = false;
+        item.scale = { x: 1, y: 1 };
+        item.position = { x: frame.x, y: frame.y };
+        item.crop = { left: 0, top: 0, right: 0, bottom: 0 };
+        item.visible = false;
+      } finally {
+        item.deferUpdateEnd();
+      }
+      box.last = key;
+    }
+    if (!box.on) {
+      box.item.selected = true;
+      box.on = true;
+    }
+  } catch (e) {
+    log("preview", "error", `vertical selection box: ${e?.message ?? e}`);
+  }
+}
+
+/** The vertical stand-in goes with the vertical picture (before its canvas) or with the main scene. */
+function dropVerticalSelectionBox() {
+  const box = st.vselBox;
+  st.vselBox = null;
+  if (!box) return;
+  try {
+    box.item.remove();
+  } catch {
+    /* gone with OBS */
+  }
+  try {
+    box.input.release();
+  } catch {
+    /* gone with OBS */
+  }
+}
+
+/**
  * A vertical "@program" layer: the main picture's copy at the layer's box. Not cropped: the copy's layers are already
  * clipped to the box (vertical.js).
  */
@@ -1347,7 +1448,8 @@ function handleBuffer(h) {
 const previewCanvas = (c) => (c === "vertical" ? "vertical" : "main");
 const DISPLAY_NAMES = { main: "wl-preview", vertical: "wl-preview-vertical", output: "wl-output-vertical" };
 /**
- * Room around the picture in the main preview, in OBS pixels (OBS takes about half as much above and below). OBS draws
+ * Room around the picture in each preview (main and vertical), in OBS pixels (OBS takes about half as much above and
+ * below). OBS draws
  * the selection box 1 pixel outside the layer, so with no room the side of a layer that fills the picture lands
  * outside the preview and isn't drawn: the left side when the preview is a little taller than the picture, the bottom
  * when it's a little wider. For a 16:9 picture, 2 is the least that keeps all four sides of the box on screen (2 at
@@ -1382,10 +1484,10 @@ function placePreview(canvas) {
     name = DISPLAY_NAMES[canvas];
     osn.NodeObs.OBS_content_createDisplay(handleBuffer(want.hwnd), name, OBS.renderMain, false, ctx);
     st.displays.set(canvas, name);
-    // OBS's own editing UI in the main preview: the selection box and handles around the selected layer, as in OBS.
-    // The vertical picture's layers are edited in Studio, so its preview is just the picture.
-    osn.NodeObs.OBS_content_setShouldDrawUI(name, canvas === "main");
-    osn.NodeObs.OBS_content_setPaddingSize(name, canvas === "main" ? PREVIEW_UI_ROOM : 0);
+    // OBS's own editing UI in both previews: the selection box and handles around the selected layer, as in OBS.
+    // Never in the output window: TikTok LIVE Studio captures all of it.
+    osn.NodeObs.OBS_content_setShouldDrawUI(name, canvas !== "output");
+    osn.NodeObs.OBS_content_setPaddingSize(name, canvas === "output" ? 0 : PREVIEW_UI_ROOM);
     // The output window is black around the picture (TikTok LIVE Studio captures all of it).
     if (canvas === "output") osn.NodeObs.OBS_content_setPaddingColor(name, 0, 0, 0);
     else osn.NodeObs.OBS_content_setPaddingColor(name, 5, 7, 15);
@@ -2025,6 +2127,7 @@ async function describe({ shots = false } = {}) {
     programs: [...st.progs].map(([id, p]) => ({ id, size: [p.scene.source?.width, p.scene.source?.height], items: [...p.items.values()].map(one) })),
     circles: [...st.circles].map(([key, c]) => ({ key, id: c.id, items: [...c.items.values()].map(one) })),
     selection: st.selBox ? { on: st.selBox.on, frame: st.selBox.last ? JSON.parse(st.selBox.last) : null } : null,
+    vselection: st.vselBox ? { on: st.vselBox.on, frame: st.vselBox.last ? JSON.parse(st.vselBox.last) : null } : null,
     nest: st.vnest ? one({ item: st.vnest, layer: { id: "vnest", source: "wl-vertical" }, input: st.vscene?.source }) : null,
     canvases: [st.ctx?.canvasId ?? null, st.vctx?.canvasId ?? null],
     displays: Object.fromEntries(st.displays),
