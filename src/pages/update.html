@@ -8,10 +8,13 @@
   </head>
   <body>
     <div id="bar" role="status" aria-live="polite">
+      <strong id="title" hidden></strong>
       <span id="text"></span>
       <span id="warning" hidden></span>
-      <button id="restart" type="button" class="main" hidden>Restart now</button>
-      <button id="later" type="button" hidden>Later</button>
+      <span class="actions">
+        <button id="restart" type="button" class="main" hidden>Restart now</button>
+        <button id="later" type="button" hidden>Later</button>
+      </span>
     </div>
     <script src="update.js"></script>
   </body>
