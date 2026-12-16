@@ -3,13 +3,16 @@ export const FIRST_CHECK_MS = 1500;
 const CHECK_EVERY_MS = 6 * 36e5;
 const CLOSE_WAIT_MS = 15e3;
 const ERROR_BANNER_MS = 8e3;
+/** Later puts the restart popup off this long; then it asks again (an update can be a crucial fix). */
+export const LATER_MS = 60 * 60e3;
 const verOf = (info) => String(info?.version ?? "").replace(/^v/, "");
 const pctOf = (n) => Math.max(0, Math.min(100, Math.round(Number(n) || 0)));
 
 /**
- * Background updates (electron-updater). The Help menu still shows the same state. `banner()` is the title-bar
- * notice, so a download is visible without opening that menu. Later only hides the notice: autoInstallOnAppQuit
- * still installs it the next time the app quits. A live engine stream never starts that restart.
+ * Background updates (electron-updater). The Help menu still shows the same state. `banner()` is the notice: a
+ * download shows quietly in the title bar, and a downloaded update asks for a restart in a popup in the middle of
+ * Studio's window. While live it stays a title-bar line (a stream is never covered or cut), and the popup comes once
+ * the stream stops. Later puts it off for an hour: autoInstallOnAppQuit still installs it the next time the app quits.
  */
 export class AppUpdates {
   constructor(env) {
@@ -40,8 +43,8 @@ export class AppUpdates {
   state = { kind: "idle" };
   /** A restart for the update is underway: the last window closing installs it instead of just quitting. */
   restarting = false;
-  /** Ready versions put off with Later. The file still installs the next time the app quits. */
-  dismissed = new Set();
+  /** A ready version put off with Later, and until when. The file still installs the next time the app quits. */
+  snoozed = null;
   /** True while the engine has a picture going out. Restart stays disabled until this is false. */
   live = false;
   errorToken = null;
@@ -76,28 +79,43 @@ export class AppUpdates {
   }
   menuClick() {
     if (this.state.kind === "ready") {
-      if (this.dismissed.delete(this.state.version)) this.env.changed();
+      if (this.snoozed) {
+        this.snoozed = null;
+        this.env.changed();
+      }
       if (!this.live) void this.restartNow();
       return;
     }
     void this.check(true);
   }
   /**
-   * What the title-bar notice shows, or null when it stays hidden.
-   * Downloading and a failed background check are quiet. Ready offers Restart now and Later.
+   * What the notice shows, or null when it stays hidden.
+   * Downloading and a failed background check are quiet title-bar lines. Ready asks for a restart in a popup in the
+   * middle (layout "center"); while live it's the title-bar line with Restart off.
    */
   banner() {
     const s = this.state;
     if (s.kind === "downloading") {
       return { phase: "downloading", text: `Downloading update v${s.version}\u2026 ${pctOf(s.percent)}%` };
     }
-    if (s.kind === "ready" && !this.dismissed.has(s.version)) {
-      const live = this.live;
+    if (s.kind === "ready" && !this.isSnoozed(s.version)) {
+      if (this.live) {
+        return {
+          phase: "ready",
+          text: "Update ready, restart to install",
+          warning: "You're live. Restart when you stop streaming.",
+          canRestart: false,
+          restartLabel: "Restart now",
+          laterLabel: "Later",
+        };
+      }
       return {
         phase: "ready",
-        text: "Update ready, restart to install",
-        warning: live ? "You're live. Restart when you stop streaming." : "",
-        canRestart: !live,
+        layout: "center",
+        title: "Update ready",
+        text: "Restart WhosLive Studio to install it.",
+        warning: "",
+        canRestart: true,
         restartLabel: "Restart now",
         laterLabel: "Later",
       };
@@ -105,18 +123,30 @@ export class AppUpdates {
     if (s.kind === "error" && s.quiet) return { phase: "error", text: "Update failed, will retry" };
     return null;
   }
-  /** The engine went live or came back. The notice's Restart button follows. */
+  /** The engine went live or stopped. Live: the title-bar line; stopped: the popup asks again. */
   setLive(live) {
     const next = !!live;
     if (next === this.live) return;
     this.live = next;
-    if (this.state.kind === "ready" && !this.dismissed.has(this.state.version)) this.env.changed();
+    if (this.state.kind === "ready" && !this.isSnoozed(this.state.version)) this.env.changed();
   }
-  /** Hide the ready notice. The downloaded update still installs on the next quit. */
+  /** Put the ready notice off for an hour. The downloaded update still installs on the next quit. */
   later() {
     if (this.state.kind !== "ready") return;
-    this.dismissed.add(this.state.version);
+    const token = {};
+    this.snoozed = { version: this.state.version, until: this.now() + LATER_MS, token };
     this.env.changed();
+    (this.env.setTimer ?? setTimeout)(() => {
+      if (this.snoozed?.token !== token) return;
+      this.snoozed = null;
+      this.env.changed();
+    }, LATER_MS);
+  }
+  isSnoozed(version) {
+    return !!this.snoozed && this.snoozed.version === version && this.now() < this.snoozed.until;
+  }
+  now() {
+    return (this.env.now ?? Date.now)();
   }
   /**
    * Closes every window first. If Studio is busy it asks, and "Stay" keeps it open: then nothing is installed until
