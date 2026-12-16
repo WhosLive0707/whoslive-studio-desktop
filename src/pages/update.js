@@ -1,18 +1,27 @@
-// The title-bar notice. Everything it shows comes from the app (window.updateNotice); it is not part of Studio's page.
+// The update notice: a title-bar line, or the restart popup in the middle of Studio. Everything it shows comes from
+// the app (window.updateNotice); it is not part of Studio's page.
 (() => {
   const api = window.updateNotice;
   if (!api) return;
   const bar = document.getElementById("bar");
+  const title = document.getElementById("title");
   const text = document.getElementById("text");
   const warning = document.getElementById("warning");
   const restart = document.getElementById("restart");
   const later = document.getElementById("later");
   let phase = "";
 
-  const measure = () => api.size(Math.ceil(bar.getBoundingClientRect().width), 26);
+  const measure = () => {
+    const r = bar.getBoundingClientRect();
+    api.size(Math.ceil(r.width), bar.dataset.layout === "center" ? Math.ceil(r.height) : 26);
+  };
   const paint = (s) => {
     phase = s?.phase || "";
     bar.dataset.phase = phase;
+    bar.dataset.layout = s?.layout === "center" ? "center" : "bar";
+    bar.setAttribute("role", s?.layout === "center" ? "alertdialog" : "status");
+    title.textContent = s?.title || "";
+    title.hidden = !s?.title;
     text.textContent = s?.text || "";
     const warn = s?.warning || "";
     warning.textContent = warn;
