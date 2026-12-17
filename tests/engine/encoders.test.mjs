@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { encoderInfo, encoderSettings, pickEncoder, silentOutputVerdict } from "../../src/engine/encoders.js";
+import { encoderFault, encoderInfo, encoderSettings, knownEncoderIds, pickEncoder, silentOutputVerdict } from "../../src/engine/encoders.js";
 
 const ALL = ["obs_x264", "obs_qsv11_v2", "h264_texture_amf", "obs_nvenc_h264_tex", "obs_nvenc_hevc_tex", "ffmpeg_svt_av1"];
 
@@ -44,4 +44,23 @@ test("a silent output: a GPU encoder that produced nothing is skipped; otherwise
   // OBS sent frames that never came out of ffmpeg: the bridge, not the encoder.
   assert.equal(silentOutputVerdict({ received: 0, hardware: true, reconnecting: false, framesSent: 120 }), "retry");
   assert.equal(silentOutputVerdict({ received: 0, hardware: true, reconnecting: false, framesSent: 0 }), "next-encoder");
+});
+
+test("an encoder is to blame for an encode error or an old driver, or a general error before any frame went out", () => {
+  assert.equal(encoderFault(-8, 5000), true);
+  assert.equal(encoderFault(-65, 0), true);
+  assert.equal(encoderFault(-4, 0), true);
+  assert.equal(encoderFault("-4", "0"), true);
+  // Frames went out: the encoder ran, so a general error later isn't pinned on it.
+  assert.equal(encoderFault(-4, 120), false);
+  // Connection errors never are: the encoder had nothing to do with them.
+  for (const code of [-1, -2, -3, -5, 0]) assert.equal(encoderFault(code, 0), false, `code ${code}`);
+});
+
+test("encoders remembered across a restart: only ones this app knows, once each", () => {
+  assert.deepEqual(knownEncoderIds(["obs_nvenc_h264_tex", "obs_nvenc_h264_tex", "nope", 7, null]), ["obs_nvenc_h264_tex"]);
+  assert.deepEqual(knownEncoderIds("obs_x264"), []);
+  assert.deepEqual(knownEncoderIds(undefined), []);
+  // A remembered failure is skipped by the next pick, down to x264.
+  assert.equal(pickEncoder(ALL, { failed: knownEncoderIds(["obs_nvenc_h264_tex"]) }).id, "h264_texture_amf");
 });

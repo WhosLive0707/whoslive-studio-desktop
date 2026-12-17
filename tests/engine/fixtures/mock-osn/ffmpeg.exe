@@ -1,14 +1,16 @@
 #!/usr/bin/env node
 // Stand-in for ffmpeg: writes a Matroska-looking header, then a chunk every 50 ms, until stopped.
+// MOCK_FFMPEG_FAIL: every one dies at once with nothing written, as when antivirus blocks or removes ffmpeg.exe.
 // MOCK_FFMPEG_FAIL_ONCE=<file>: the first one (no such file yet) dies at once, like a blocked or crashing ffmpeg.
 // MOCK_FFMPEG_SILENT=1, or MOCK_FFMPEG_SILENT_ONCE=<file> for the first one only: it runs but never puts out a byte,
-// like OBS opening a GPU encoder that produces nothing.
+// like OBS opening a GPU encoder that produces nothing, or security software letting ffmpeg run but blocking its port.
 const fs = require("node:fs");
 const first = (file) => {
   if (!file || fs.existsSync(file)) return false;
   fs.writeFileSync(file, "");
   return true;
 };
+if (process.env.MOCK_FFMPEG_FAIL) process.exit(1);
 if (first(process.env.MOCK_FFMPEG_FAIL_ONCE)) {
   process.stderr.write("bind failed\n");
   process.exit(1);

@@ -11,6 +11,8 @@ import { earlyDevices } from "./early.js";
 import { noteStream } from "./live.js";
 import { reportPriority } from "./priority.js";
 import { RECORDINGS_FOLDER } from "./recording.js";
+import { killStrays } from "./strays.js";
+import { engineFrozen, WATCH_MS } from "./watchdog.js";
 
 const DIST = __dirname;
 
@@ -35,7 +37,7 @@ export function recordingsDir() {
 
 /** Calls Studio may make, and how long each may take (a stream start waits for the relay; a recording's stop waits for
  *  OBS to finish the file). */
-const CALLS = { init: 60_000, devices: 20_000, setScene: 10_000, setVerticalScene: 10_000, setAudio: 5_000, preview: 5_000, outputWindow: 5_000, startStream: 60_000, stopStream: 10_000, reconnectStream: 60_000, startRecording: 15_000, stopRecording: 30_000, saveClip: 20_000, setOverlayPace: 5_000 };
+const CALLS = { init: 60_000, restart: 75_000, devices: 20_000, setScene: 10_000, setVerticalScene: 10_000, setAudio: 5_000, preview: 5_000, outputWindow: 5_000, startStream: 60_000, stopStream: 10_000, reconnectStream: 60_000, startRecording: 15_000, stopRecording: 30_000, saveClip: 20_000, setOverlayPace: 5_000 };
 
 export class EngineClient {
   constructor({ version, log = () => void 0, onLive = () => void 0, onPreview = () => void 0, onStartup = () => void 0 }) {
@@ -59,6 +61,23 @@ export class EngineClient {
     this.priority = { process: null, gpu: null };
     /** Where each preview tile is, in DIP from the window's content origin, so the update notice can miss it. */
     this.tiles = new Map();
+    /** Encoders that failed this session ("encoder-failed"): a restarted engine never tries them again. */
+    this.failedEncoders = new Set();
+    /** "js" once the engine found ffmpeg.exe unusable on this PC ("bridge"): a restarted engine starts on the built-in
+     *  bridge (rtmpBridge.js) instead of trying ffmpeg.exe again. */
+    this.bridge = "ffmpeg";
+    /** When the engine last said anything, and whether OBS's browser source is loading ("busy"): the watchdog's view. */
+    this.lastHeard = 0;
+    this.busy = false;
+    this.watchTimer = null;
+    /** A frozen engine's OBS processes being ended: the next engine waits for it. */
+    this.cleaning = null;
+    /** The last stop had to end the engine (it didn't shut down in time). */
+    this.forced = false;
+    /** Studio's last preview placement per picture, and the engine that has it: a fresh engine (after a crash or a
+     *  restart) gets it again at once, since Studio only sends it again when its tile moves. */
+    this.lastPreview = new Map();
+    this.previewProc = null;
   }
 
   /** The Studio window that gets the engine's events (the last one that called it). */
@@ -84,13 +103,19 @@ export class EngineClient {
 
   start() {
     if (this.ready) return this.ready;
-    this.ready = new Promise((resolve, reject) => {
+    // A frozen engine's leftovers go first: the new OBS needs the camera and the encoder they held.
+    const after = this.cleaning ?? Promise.resolve();
+    this.ready = after.then(() => new Promise((resolve, reject) => {
       const proc = utilityProcess.fork(path.join(DIST, "engine-host.cjs"), [], { serviceName: "WhosLive Studio Engine", stdio: "pipe" });
       this.proc = proc;
+      this.lastHeard = Date.now();
+      this.busy = false;
+      this.watch(proc);
       proc.stdout?.on("data", (d) => this.log("engine", "info", String(d).trim()));
       proc.stderr?.on("data", (d) => this.log("engine", "error", String(d).trim()));
       let hello = false;
       proc.on("message", (m) => {
+        if (this.proc === proc) this.lastHeard = Date.now();
         if (m && typeof m.id === "number") {
           this.waits.settle(m.id, !!m.ok, m.ok ? m.result : new Error(m.error || "Engine error"));
           return;
@@ -102,15 +127,23 @@ export class EngineClient {
         }
         if (m?.event === "log") this.log(m.data?.stage ?? "engine", m.data?.level ?? "info", m.data?.msg ?? "");
         // Loading OBS's browser source holds the engine for a moment: calls wait for it instead of failing.
-        else if (m?.event === "busy") this.waits.pause();
-        else if (m?.event === "idle") this.waits.resume();
+        else if (m?.event === "busy") {
+          this.busy = true;
+          this.waits.pause();
+        } else if (m?.event === "idle") {
+          this.busy = false;
+          this.waits.resume();
+        }
         else if (m?.event === "startup") this.onStartup(m.data ?? {});
         else if (m?.event) {
+          if (m.event === "encoder-failed" && typeof m.data?.encoder?.id === "string") this.failedEncoders.add(m.data.encoder.id);
+          if (m.event === "bridge" && m.data?.kind === "js") this.bridge = "js";
           this.watchLive(m.event, m.data);
           this.send(m.event, m.data);
         }
       });
       proc.on("exit", (code) => {
+        this.unwatch(proc);
         const crashed = this.proc === proc && !this.stopping;
         this.proc = null;
         this.ready = null;
@@ -124,14 +157,69 @@ export class EngineClient {
         // Studio shows it and falls back; the next call starts a fresh engine.
         if (crashed) this.send("crashed", { code });
       });
-    });
+    }));
     return this.ready;
+  }
+
+  /** Every few seconds while this engine runs: live and silent too long means OBS froze, so it's ended (Studio gets
+   *  "crashed" and starts a fresh one) instead of holding a frozen stream until the streamer restarts the app. */
+  watch(proc) {
+    this.unwatch();
+    this.watchTimer = setInterval(() => {
+      if (this.proc !== proc || this.stopping) return;
+      const now = Date.now();
+      if (!engineFrozen({ streaming: this.streaming, busy: this.busy, lastHeard: this.lastHeard, now })) return;
+      this.log("watchdog", "error", `the engine said nothing for ${Math.round((now - this.lastHeard) / 1000)}s while live: ending it so a fresh one can start`);
+      this.kill();
+    }, WATCH_MS);
+    this.watchTimer.unref?.();
+  }
+
+  unwatch(proc) {
+    if (proc && this.proc !== proc && this.proc) return;
+    if (this.watchTimer) clearInterval(this.watchTimer);
+    this.watchTimer = null;
+  }
+
+  /** Ends a frozen engine at once, and its OBS processes after it. Its exit sends Studio "crashed". */
+  kill() {
+    const proc = this.proc;
+    if (!proc) return;
+    this.unwatch();
+    try {
+      proc.kill();
+    } catch {
+      /* already gone */
+    }
+    this.cleanStrays();
+  }
+
+  cleanStrays() {
+    if (this.cleaning) return this.cleaning;
+    this.cleaning = killStrays(engineDir()).then((ended) => {
+      this.log("watchdog", "error", ended ? "ended this install's left-over OBS processes" : "couldn't check for left-over OBS processes");
+    }).finally(() => {
+      this.cleaning = null;
+    });
+    return this.cleaning;
+  }
+
+  /** Studio's "restart": a fresh engine (OBS and its host), as a restart of the app would give, without one. Studio
+   *  sends its scene, sound and preview again afterwards, as it does after a crash. */
+  async restart() {
+    this.forced = false;
+    await this.stop(5000);
+    // Only after an engine that had to be ended: one that shut down cleanly took its OBS with it (and a recording's file
+    // was finished), so nothing is left to end.
+    if (this.forced) await this.cleanStrays();
+    return this.init();
   }
 
   async call(type, args) {
     if (!(type in CALLS)) throw new Error(`Unknown engine call ${type}`);
     // Where OBS is and its data folder come from the app, never from the page: Studio's init carries no settings.
     if (type === "init") return this.init();
+    if (type === "restart") return this.restart();
     if (!this.proc) {
       // Nothing is running: nothing to stop, and nothing to clip (never start OBS for these).
       if (type === "stopStream") return { ok: true };
@@ -148,7 +236,18 @@ export class EngineClient {
       this.early = null;
       if (early) return early.catch(() => this.call("devices", args));
     }
+    if (type === "preview") {
+      this.lastPreview.set(args?.canvas === "vertical" ? "vertical" : "main", args);
+      this.previewProc = this.proc;
+    }
     return this.post(type, args);
+  }
+
+  /** A fresh engine shows Studio's preview where it last was, without waiting for the tile to move. */
+  replayPreview() {
+    if (!this.proc || this.previewProc === this.proc || this.lastPreview.size === 0) return;
+    this.previewProc = this.proc;
+    for (const args of this.lastPreview.values()) void this.post("preview", args).catch(() => undefined);
   }
 
   async post(type, args) {
@@ -184,8 +283,9 @@ export class EngineClient {
 
   init() {
     if (!this.initDone) {
-      this.initDone = this.post("init", { dir: engineDir(), appData: path.join(app.getPath("userData"), "engine"), version: this.version, recordings: recordingsDir() }).then((r) => {
+      this.initDone = this.post("init", { dir: engineDir(), appData: path.join(app.getPath("userData"), "engine"), version: this.version, recordings: recordingsDir(), failedEncoders: [...this.failedEncoders], bridge: this.bridge }).then((r) => {
         if (r?.priority) this.priority = reportPriority(r.priority);
+        this.replayPreview();
         return r;
       }).catch((e) => {
         this.initDone = null;
@@ -270,8 +370,13 @@ export class EngineClient {
   stop(killAfterMs = 8000) {
     const proc = this.proc;
     if (!proc) return Promise.resolve();
+    this.forced = false;
     const exited = new Promise((res) => proc.once("exit", () => res()));
-    const t = setTimeout(() => proc.kill(), killAfterMs);
+    const t = setTimeout(() => {
+      // It didn't shut down in time: its OBS may be stuck too (restart() ends that as well).
+      this.forced = true;
+      proc.kill();
+    }, killAfterMs);
     proc.once("exit", () => clearTimeout(t));
     if (!this.stopping) {
       this.initDone = null;
