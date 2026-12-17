@@ -8,10 +8,14 @@
 // Congestion: when the upload can't keep up, reading from ffmpeg pauses, so ffmpeg stops reading OBS's RTMP, so
 // OBS sees a congested connection and drops frames properly. Its dynamic bitrate stays off (host.js): changing the
 // encoder's bitrate mid-stream can stop a hardware encoder for good.
+//
+// When ffmpeg.exe can't run on a PC (antivirus that blocks or removes it), the link uses the built-in bridge instead
+// (bridge: "js", rtmpBridge.js): OBS publishes to the app itself, and the same Matroska goes up the same WebSocket.
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import net from "node:net";
+import { RtmpBridge } from "./rtmpBridge.js";
 import { hostCodeText } from "./startError.js";
 
 /** ffmpeg's arguments: listen for one RTMP publish, write it as live Matroska to stdout. */
@@ -28,6 +32,14 @@ export function bridgeArgs(port, key) {
 /** The relay URL with the audio codec the relay should expect (OBS always sends AAC). */
 export function relayUrl(url) {
   return `${url}${url.includes("?") ? "&" : "?"}a=aac`;
+}
+
+/** This PC can't use ffmpeg.exe: it couldn't start, it stopped before passing on a byte, or it ran but OBS couldn't
+ *  reach it (OBS's "couldn't connect", -2, with nothing received: security software that lets ffmpeg.exe run but
+ *  blocks its local port). */
+export function ffmpegUnusable(link) {
+  if (link?.bridge !== "ffmpeg" || link.received > 0) return false;
+  return /^bridge:(spawn|exit:)/.test(link.closedWhy) || link.closedWhy === "obs:-2";
 }
 
 /** Only WhosLive's relay (or a local one in tests). */
@@ -63,13 +75,25 @@ export function pressure(bufferedBytes, kbps, paused) {
 
 /**
  * One link to the relay: an ffmpeg listener and a WebSocket. Events: "open" (media can flow: start OBS's output now),
- * "relay" (a relay message, passed through as is), "closed" ({ code, reason, wasOpen }), "stats".
+ * "relay" (a relay message, passed through as is), "closed" ({ code, reason, wasOpen, why }), "stats".
+ * `why` is a fixed tag for what closed it, with no paths or keys: "relay:<code>" (the relay closed it), "bridge:spawn"
+ * (ffmpeg couldn't start), "bridge:exit:<code>" (ffmpeg stopped), "relay:not-open", "ended", or what the engine passes
+ * to shut() ("obs:<code>", "output:start", "reconnect").
  * A reconnect is a new link (a new token): the relay needs each link to start with a fresh header and a keyframe.
  */
 export class RelayLink extends EventEmitter {
-  constructor({ ffmpeg, url, kbps, log = () => void 0, WebSocketImpl = globalThis.WebSocket, spawnImpl = spawn }) {
+  constructor({ ffmpeg, url, kbps, bridge = "ffmpeg", log = () => void 0, busy = () => void 0, WebSocketImpl = globalThis.WebSocket, spawnImpl = spawn, BridgeImpl = RtmpBridge }) {
     super();
     this.ffmpeg = ffmpeg;
+    /** "ffmpeg": ffmpeg.exe rewraps OBS's publish; "js": the app does it itself (rtmpBridge.js). */
+    this.bridge = bridge === "js" ? "js" : "ffmpeg";
+    this.BridgeImpl = BridgeImpl;
+    this.inner = null;
+    /** The `why` this link closed with (closed only). */
+    this.closedWhy = "";
+    /** busy(true) right before starting ffmpeg.exe and busy(false) once Windows has: antivirus can hold a new program's
+     *  start for half a minute, and the engine says nothing meanwhile (the app's watchdog allows for that). */
+    this.busy = busy;
     this.url = url;
     this.kbps = kbps;
     this.log = log;
@@ -83,7 +107,7 @@ export class RelayLink extends EventEmitter {
     this.closed = false;
     this.paused = false;
     this.bytes = 0;
-    /** Bytes ffmpeg has handed over: what OBS has actually put out. */
+    /** Bytes the bridge (ffmpeg or the built-in one) has handed over: what OBS has actually put out. */
     this.received = 0;
     this.firstByteAt = 0;
     this.pending = [];
@@ -101,9 +125,10 @@ export class RelayLink extends EventEmitter {
     this.connect();
   }
 
-  /** The local ffmpeg listener, ready for OBS to publish to (this.rtmp). Nothing goes to the relay yet. */
+  /** The local listener (ffmpeg, or the built-in bridge), ready for OBS to publish to (this.rtmp). Nothing goes to the relay yet. */
   async prepare() {
     if (!relayUrlOk(this.url)) throw new Error("Not a WhosLive relay address");
+    if (this.bridge === "js") return this.prepareInner();
     for (let attempt = 1; ; attempt++) {
       const early = await this.startBridge();
       if (this.closed) throw new Error("Local stream bridge stopped");
@@ -120,7 +145,15 @@ export class RelayLink extends EventEmitter {
     this.port = await freePort();
     // Shut while a port was found: no ffmpeg (one with -listen 1 would wait forever for OBS).
     if (this.closed) return null;
-    const proc = this.spawn(this.ffmpeg, bridgeArgs(this.port, this.key), { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    // Starting a program can block this process for a long time (antivirus scanning a new ffmpeg.exe): the app is told,
+    // so its watchdog waits longer meanwhile.
+    this.busy(true);
+    let proc;
+    try {
+      proc = this.spawn(this.ffmpeg, bridgeArgs(this.port, this.key), { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    } finally {
+      this.busy(false);
+    }
     this.proc = proc;
     let errText = "";
     let ready = false;
@@ -166,6 +199,25 @@ export class RelayLink extends EventEmitter {
     return early;
   }
 
+  /** The built-in bridge: listening at once, inside the app, no ffmpeg.exe. */
+  async prepareInner() {
+    const b = new this.BridgeImpl({ key: this.key });
+    this.inner = b;
+    b.on("data", (chunk) => {
+      this.firstByteAt ||= Date.now();
+      this.received += chunk.byteLength;
+      this.send(chunk);
+    });
+    b.on("error", (e) => {
+      if (!this.closed) this.log("relay", "error", `built-in bridge: ${e?.message ?? e}`);
+      this.shut(4500, "Local stream bridge stopped", "bridge:js");
+    });
+    // OBS's connection ended: OBS stopped its output (its own stop signal closes the link first) or broke off.
+    b.on("close", () => this.shut(4500, "Local stream bridge stopped", "bridge:js"));
+    this.port = await b.listen();
+    if (this.closed) throw new Error("Local stream bridge stopped");
+  }
+
   /** The WebSocket to the relay. "open" means OBS can start publishing. */
   connect() {
     if (this.closed || this.ws) return;
@@ -188,7 +240,7 @@ export class RelayLink extends EventEmitter {
       }
       this.emit("relay", msg);
     };
-    ws.onclose = (e) => this.shut(e?.code ?? 1006, e?.reason ?? "");
+    ws.onclose = (e) => this.shut(e?.code ?? 1006, e?.reason ?? "", `relay:${Number(e?.code) || 1006}`);
     ws.onerror = () => void 0; // onclose follows with the code
     let last = 0, lastT = Date.now();
     this.timer = setInterval(() => {
@@ -211,9 +263,11 @@ export class RelayLink extends EventEmitter {
     if (p === "pause") {
       this.paused = true;
       this.proc?.stdout.pause();
+      this.inner?.pause();
     } else if (p === "resume") {
       this.paused = false;
       this.proc?.stdout.resume();
+      this.inner?.resume();
     }
   }
 
@@ -237,13 +291,14 @@ export class RelayLink extends EventEmitter {
     } catch {
       /* closing anyway */
     }
-    setTimeout(() => this.shut(1000, "streamer ended"), 1500);
+    setTimeout(() => this.shut(1000, "streamer ended", "ended"), 1500);
   }
 
   /** `why`: a fixed label Studio records with the failure (never engine text). */
-  shut(code, reason, why) {
+  shut(code, reason, why = "") {
     if (this.closed) return;
     this.closed = true;
+    this.closedWhy = String(why || "");
     clearInterval(this.timer);
     try {
       if (this.ws && this.ws.readyState <= 1) this.ws.close(code >= 4000 || code === 1000 ? code : 1000, reason.slice(0, 100));
@@ -252,6 +307,11 @@ export class RelayLink extends EventEmitter {
     }
     try {
       this.proc?.kill();
+    } catch {
+      /* already gone */
+    }
+    try {
+      this.inner?.close();
     } catch {
       /* already gone */
     }

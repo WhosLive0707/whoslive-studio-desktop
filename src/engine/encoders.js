@@ -27,6 +27,23 @@ export function pickEncoder(available, { prefer, failed = [] } = {}) {
   return ENCODERS.find((e) => have.has(e.id) && !bad.has(e.id)) ?? null;
 }
 
+/** Ids from `list` that are encoders this app knows, once each (what an earlier engine found broken this session). */
+export function knownEncoderIds(list) {
+  return Array.isArray(list) ? [...new Set(list.filter((id) => typeof id === "string" && KNOWN.has(id)))] : [];
+}
+
+/**
+ * Whether a stream's stop is the encoder's fault, so the next start uses the next encoder (OBS's own advice when
+ * NVENC/AMF/QuickSync won't run: use another encoder). -8 (encode error) and -65 (outdated driver) always are. -4
+ * (OBS's general error) is when the output stopped before it sent a single frame: the encoder never started. A
+ * connection error (-1 to -3, -5) never is: the encoder had nothing to do with it.
+ */
+export function encoderFault(code, sentFrames) {
+  const c = Number(code);
+  if (c === -8 || c === -65) return true;
+  return c === -4 && !(Number(sentFrames) > 0);
+}
+
 /** Whole kbps within what platforms take (Twitch's ceiling is 8,000; YouTube 1440p60 takes up to 24,000). */
 export const clampKbps = (kbps) => Math.max(500, Math.min(51_000, Math.round(Number(kbps) || 6000)));
 

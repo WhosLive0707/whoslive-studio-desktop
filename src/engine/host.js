@@ -9,13 +9,13 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { open as openFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { encoderInfo, encoderSettings, pickEncoder, SILENT_OUTPUT_MS, SILENT_RETRY_LIMIT, silentOutputVerdict } from "./encoders.js";
+import { encoderFault, encoderInfo, encoderSettings, knownEncoderIds, pickEncoder, SILENT_OUTPUT_MS, SILENT_RETRY_LIMIT, silentOutputVerdict } from "./encoders.js";
 import { ALIGN, BOUNDS, itemTransform, levelToFactor, sameTransform, smoothFactor } from "./layout.js";
 import { roundAspect, roundMaskPng } from "./maskImage.js";
 import { materializeSource, winMediaDir } from "./mediaFiles.js";
 import { diffScene, emptyDiff, planScene } from "./scene.js";
 import { CLIP_NAME, CLIP_SECONDS, CLIPS_ON, RECORDING_FORMAT, RECORDING_MUXER, RECORDING_NAME, recordingError, recordingKbps } from "./recording.js";
-import { RelayLink } from "./relay.js";
+import { ffmpegUnusable, RelayLink } from "./relay.js";
 import { AUDIO_ONLY, MASK_ALPHA } from "./sources.js";
 import { circleInner, circleItem } from "./circleLayer.js";
 import { beginEnginePriority, processPriorityFor } from "./priority.js";
@@ -95,6 +95,9 @@ const st = {
   silentRetries: new Map(),
   /** Per picture: what its Go Live asked for, so a reconnect streams the same. */
   streamArgs: new Map(),
+  /** How OBS's stream reaches the relay link: "ffmpeg" (ffmpeg.exe) until ffmpeg.exe can't run on this PC, then "js"
+   *  (the built-in bridge, rtmpBridge.js) for the rest of the app's session. */
+  bridge: "ffmpeg",
   timers: [],
   // Inputs a scene switch took out of every picture, kept alive (as OBS keeps a source that's in another scene) so
   // switching back reuses them instead of tearing down and restarting cameras, game captures and browser pages.
@@ -169,8 +172,12 @@ function raisePriority(osn) {
   }
 }
 
-function init({ dir, appData, version, recordings }) {
+function init({ dir, appData, version, recordings, failedEncoders, bridge }) {
   if (typeof recordings === "string" && recordings) st.recordings = recordings;
+  // An earlier engine this session found ffmpeg.exe unusable (the app remembers): straight to the built-in bridge.
+  if (bridge === "js") st.bridge = "js";
+  // Encoders an earlier engine found broken this session (the app remembers them across a restart): never tried again.
+  for (const id of knownEncoderIds(failedEncoders)) if (!st.failedEncoders.includes(id)) st.failedEncoders.push(id);
   if (st.osn) return { ready: true, encoders: st.osn.VideoEncoderFactory.types(), priority: st.priority };
   st.dir = dir;
   st.appData = typeof appData === "string" ? appData : "";
@@ -1551,9 +1558,26 @@ const canvasOf = (c) => (c === "vertical" ? "vertical" : "main");
 /** Events about a picture's stream say which (Studio's uploads listen for their own). */
 const emitFor = (canvas, event, data) => emit(event, { ...data, canvas });
 
-async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, reconnect = false, canvas: which }) {
+/** ffmpeg.exe can't be used on this PC (blocked or removed by antivirus, say): every stream from now on uses the
+ *  built-in bridge, and the app remembers it if the engine restarts. The log says what gave it away. */
+function useBuiltInBridge(why) {
+  if (st.bridge === "js") return;
+  st.bridge = "js";
+  log("relay", "error", `ffmpeg.exe can't be used on this PC (${why || "unknown"}): streams use the built-in bridge from now on`);
+  emit("bridge", { kind: "js" });
+}
+
+async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, reconnect = false, canvas: which, bridgeRetry = false }) {
   const canvas = canvasOf(which);
-  if (st.outs.has(canvas) && !reconnect) throw new Error("Already live");
+  const held = st.outs.get(canvas);
+  if (held && !reconnect) {
+    // A stream whose link already closed but was never cleared (its stop failed part way) isn't live: clear it, so this
+    // Go Live works instead of failing with "Already live" until the app restarts.
+    if (!held.link?.closed) throw new Error("Already live");
+    log("output", "error", "cleared a stream that had already ended");
+    stopOutput(true, held);
+    st.outs.delete(canvas);
+  }
   if (canvas === "vertical" && !st.vctx) throw new Error("The vertical picture isn't set up");
   if (!reconnect) {
     st.silentRetries.delete(canvas);
@@ -1573,12 +1597,14 @@ async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, 
   const keepSize = canvas === "main" && !!st.rec;
   if (!keepSize && width && height && (width !== cv.width || height !== cv.height)) setCanvasOf(ctx, cv, { width, height });
   const size = keepSize ? (st.mainOut ?? cv) : { width: width ?? cv.width, height: height ?? cv.height };
-  const link = new RelayLink({ ffmpeg: path.join(st.dir, "ffmpeg.exe"), url, kbps, log });
-  const out = { canvas, link, info: encoderInfo(enc.id), kbps, url, stopping: false, streaming: null, encoder: null, service: null, startedAt: Date.now() };
+  const link = new RelayLink({ ffmpeg: path.join(st.dir, "ffmpeg.exe"), url, kbps, bridge: st.bridge, log, busy: (on) => emit(on ? "busy" : "idle", on ? { why: "bridge" } : {}) });
+  const out = { canvas, link, info: encoderInfo(enc.id), kbps, url, stopping: false, streaming: null, encoder: null, service: null, startedAt: Date.now(), preparing: true };
   st.outs.set(canvas, out);
   link.on("relay", (msg) => emitFor(canvas, "relay", msg));
   link.on("stats", (s) => (out.linkStats = s));
   link.on("closed", (info) => {
+    const unusable = ffmpegUnusable(link);
+    if (unusable) useBuiltInBridge(link.closedWhy);
     stopOutput(false, out);
     if (st.outs.get(canvas) === out) {
       st.outs.delete(canvas);
@@ -1589,12 +1615,16 @@ async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, 
         setCanvasOf(ctx, plan.canvas);
       }
     }
+    // A start that failed because ffmpeg.exe can't run starts again on the built-in bridge (below): Studio hears
+    // nothing. A live stream OBS couldn't get to ffmpeg.exe closes as usual, and Studio's reconnect goes out on the
+    // built-in bridge.
+    if (unusable && out.preparing) return;
     emitFor(canvas, "closed", info);
   });
   link.on("open", () => {
     try {
       out.streaming.start();
-      emitFor(canvas, "open", { encoder: out.info });
+      emitFor(canvas, "open", { encoder: out.info, bridge: link.bridge });
       startClips(out);
       out.openAt = Date.now();
       out.silentTimer = setTimeout(() => checkSilentOutput(out), SILENT_OUTPUT_MS);
@@ -1650,16 +1680,33 @@ async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, 
     out.streaming = s;
     // The local listener first, so OBS has somewhere to publish; then the relay. OBS starts on the relay's "open".
     await link.prepare();
+    out.preparing = false;
     if (st.outs.get(canvas) !== out || out.stopping || !out.service) throw new Error("The stream was stopped while starting");
     out.service.update({ server: link.rtmp.server, key: link.rtmp.key, use_auth: false, bwtest: false });
     emitFor(canvas, "format", { encoder: out.info, kbps, width: size.width, height: size.height, fps: cv.fps });
     link.connect();
     return { encoder: out.info };
   } catch (e) {
-    link.shut(4500, "The engine couldn't start the stream");
+    out.preparing = false;
+    link.shut(4500, "The engine couldn't start the stream", "output:start");
     stopOutput(true, out);
     if (st.outs.get(canvas) === out) st.outs.delete(canvas);
+    // ffmpeg.exe couldn't run (it never got going): the same start again, once, on the built-in bridge.
+    if (!bridgeRetry && ffmpegUnusable(link)) {
+      useBuiltInBridge(link.closedWhy);
+      return startStream({ url, kbps, audioKbps, prefer, width, height, reconnect, canvas: which, bridgeRetry: true });
+    }
     throw e;
+  }
+}
+
+/** Frames OBS's output has sent so far (0 when it never got going; null when OBS can't say). */
+function sentFrames(out) {
+  try {
+    const n = Number(out.streaming?.totalFrames);
+    return Number.isFinite(n) ? n : null;
+  } catch {
+    return null;
   }
 }
 
@@ -1668,10 +1715,14 @@ function onSignal(out, sig) {
   // OBS couldn't reach the local ffmpeg and is retrying: a silent output is then not the encoder's fault.
   if (sig?.signal === "reconnect") out.reconnecting = true;
   if (sig?.signal !== "stop" || out.stopping) return;
-  if (sig.code === -8 || sig.code === -65) {
-    // The encoder failed (a busy or outdated GPU encoder): the next start uses the next one, like OBS falls back.
-    encoderFailed(out.canvas, out.info.id, `failed (${sig.code}) ${sig.error ?? ""}`, sig.code === -65);
-  }
+  const code = Number(sig.code) || 0;
+  const frames = sentFrames(out);
+  // Every stop Studio didn't ask for, with OBS's code: the only record of why a stream ended (app-events.log).
+  log("output", "error", `stopped code=${code} frames=${frames ?? "?"} encoder=${out.info.id} ${sig.error ?? ""}`);
+  // The encoder failed (a busy or outdated GPU encoder, or one that never started: OBS's -4 before a single frame):
+  // the next start uses the next one, like OBS falls back. An unknown frame count counts as sent, so a doubt never
+  // takes a working encoder away.
+  if (encoderFault(code, frames ?? 1)) encoderFailed(out.canvas, out.info.id, `failed (${code}) ${sig.error ?? ""}`, code === -65);
   // OBS gave up on the local publish: close the relay link so Studio reconnects with a fresh token (as it does for
   // the browser encoder); the relay holds the platforms meanwhile.
   out.link.shut(4500, "Engine output stopped", Number.isInteger(sig.code) && Math.abs(sig.code) < 10_000 ? `obs:${sig.code}` : undefined);
@@ -1765,7 +1816,7 @@ async function reconnectStream({ url, canvas: which }) {
   const args = st.streamArgs.get(canvas) ?? { kbps: prev ? prev.kbps : 6000 };
   if (prev) {
     prev.link.removeAllListeners("closed");
-    prev.link.shut(4000, "reconnecting");
+    prev.link.shut(4000, "reconnecting", "reconnect");
     stopOutput(false, prev);
     st.outs.delete(canvas);
   }
