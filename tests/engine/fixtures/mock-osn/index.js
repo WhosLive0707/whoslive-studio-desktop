@@ -154,7 +154,7 @@ class Streaming {
   }
   start() {
     this.started = true;
-    log.push(["stream-start", this.service.settings.server, this.videoEncoder.id, this.videoEncoder.settings]);
+    log.push(["stream-start", this.service.settings.server, this.videoEncoder.id, this.videoEncoder.settings, { dynamicBitrate: !!this.network?.enableDynamicBitrate }]);
     setTimeout(() => this.signalHandler?.({ type: "streaming", signal: "start", code: 0 }), 5);
     // MOCK_NVENC_FAIL: the GPU encoder fails right after starting (a busy or outdated NVENC), like OBS reports it.
     if (process.env.MOCK_NVENC_FAIL && this.videoEncoder.id === "obs_nvenc_h264_tex")
