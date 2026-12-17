@@ -26,7 +26,9 @@ Studio (web page in the app)  --whosliveDesktop.engine-->  app main process (src
   (nothing is re-encoded), and its bytes go up the same WebSocket, with the same token and messages, that the browser
   encoder uses. Platform keys never reach this PC, and billing, hold/resume and limits work as they do today.
 - **Congestion is handled the way OBS handles it.** If the upload falls behind, reading from ffmpeg pauses. OBS then
-  sees a congested connection and uses its dynamic bitrate, then drops frames properly.
+  sees a congested connection and drops frames properly. OBS's dynamic bitrate stays off, as OBS's developers advise
+  for streams that drop to 0 kbps: it changes the encoder's bitrate mid-stream, which can stop a hardware encoder for
+  good (Intel QuickSync did, Dec 16), and stopping a stuck output locks up the engine.
 - **OBS starts with the app** (`startEngineEarly` in main.js, `warm()` in client.js), so Studio's page loads while
   OBS starts, and the device list is fetched right after for Studio's first `devices` (src/engine/early.js). No Studio
   page using it within 3 minutes (signed out, say): it stops, and starts again when Studio asks. How long OBS took
