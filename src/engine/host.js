@@ -14,7 +14,7 @@ import { ALIGN, BOUNDS, itemTransform, levelToFactor, sameTransform, smoothFacto
 import { roundAspect, roundMaskPng } from "./maskImage.js";
 import { materializeSource, winMediaDir } from "./mediaFiles.js";
 import { diffScene, emptyDiff, planScene } from "./scene.js";
-import { CLIP_NAME, CLIP_SECONDS, RECORDING_FORMAT, RECORDING_MUXER, RECORDING_NAME, recordingError, recordingKbps } from "./recording.js";
+import { CLIP_NAME, CLIP_SECONDS, CLIPS_ON, RECORDING_FORMAT, RECORDING_MUXER, RECORDING_NAME, recordingError, recordingKbps } from "./recording.js";
 import { RelayLink } from "./relay.js";
 import { AUDIO_ONLY, MASK_ALPHA } from "./sources.js";
 import { circleInner, circleItem } from "./circleLayer.js";
@@ -1968,9 +1968,8 @@ function dropRecording(rec, force) {
  * tearing it down before the stream output had stopped hung OBS ("Timed out waiting for output stop before release"):
  * the engine froze, Studio never heard "closed", and it kept showing LIVE with nothing going out (Speeeedy1, five
  * times from 9 to 14 Dec 2026, each on AdvancedReplayBuffer::Destroy). Off until that teardown is made safe;
- * preload's capabilities.clips is false meanwhile, so Studio shows no Clip button.
+ * preload's capabilities.clips is false meanwhile, so Studio shows no Clip button. The switch is CLIPS_ON in recording.js.
  */
-const CLIPS_ON = false;
 
 /**
  * Clip: OBS's replay buffer on the main stream's encoder, from the moment it's live. A recording that's never started

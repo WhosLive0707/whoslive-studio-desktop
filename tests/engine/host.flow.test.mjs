@@ -739,7 +739,7 @@ test("Record: the main picture to an MP4 on its own encoder, live or not; Clip s
   assert.deepEqual([again.ok, again.already, again.startedAt], [true, true, started.startedAt]);
   assert.equal(h.osnLog().filter((e) => e[0] === "rec-start").length, 1);
 
-  // A stream while recording: it shares track 1 and doesn't rescale the recorded picture. Clip is off (host.js
+  // A stream while recording: it shares track 1 and doesn't rescale the recorded picture. Clip is off (recording.js
   // CLIPS_ON): no replay buffer runs on the stream, so a dropped link can't hang on tearing one down.
   const relay = await startRelay();
   t.after(() => relay.wss.close());
@@ -830,7 +830,7 @@ test("a recording OBS stops on its own says why and keeps its file; a failed enc
   await h.until(() => h.events.find((e) => e.event === "closed"), 6000);
 });
 
-test("Clip still finishes when OBS doesn't say it wrote the file: the new file on disk says so", { skip: skip || "Clip is off (host.js CLIPS_ON)" }, async (t) => {
+test("Clip still finishes when OBS doesn't say it wrote the file: the new file on disk says so", { skip: skip || "Clip is off (recording.js CLIPS_ON)" }, async (t) => {
   const h = startHost({ MOCK_RB_NO_WROTE: "1" });
   t.after(() => h.child.kill());
   await h.until(() => h.events.find((e) => e.event === "hello"));
