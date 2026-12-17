@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { encoderInfo, encoderSettings, pickEncoder } from "../../src/engine/encoders.js";
+import { encoderInfo, encoderSettings, pickEncoder, silentOutputVerdict } from "../../src/engine/encoders.js";
 
 const ALL = ["obs_x264", "obs_qsv11_v2", "h264_texture_amf", "obs_nvenc_h264_tex", "obs_nvenc_hevc_tex", "ffmpeg_svt_av1"];
 
@@ -33,4 +33,15 @@ test("encoder info says whether it is hardware", () => {
   assert.equal(encoderInfo("obs_nvenc_h264_tex").hardware, true);
   assert.equal(encoderInfo("obs_x264").hardware, false);
   assert.equal(encoderInfo("mystery").vendor, "unknown");
+});
+
+test("a silent output: a GPU encoder that produced nothing is skipped; otherwise only the link starts over", () => {
+  assert.equal(silentOutputVerdict({ received: 1, hardware: true, reconnecting: false }), null);
+  assert.equal(silentOutputVerdict({ received: 0, hardware: true, reconnecting: false }), "next-encoder");
+  // OBS still trying to reach the local ffmpeg: the encoder isn't to blame.
+  assert.equal(silentOutputVerdict({ received: 0, hardware: true, reconnecting: true }), "retry");
+  assert.equal(silentOutputVerdict({ received: 0, hardware: false, reconnecting: false }), "retry");
+  // OBS sent frames that never came out of ffmpeg: the bridge, not the encoder.
+  assert.equal(silentOutputVerdict({ received: 0, hardware: true, reconnecting: false, framesSent: 120 }), "retry");
+  assert.equal(silentOutputVerdict({ received: 0, hardware: true, reconnecting: false, framesSent: 0 }), "next-encoder");
 });

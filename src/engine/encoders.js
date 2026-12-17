@@ -56,3 +56,19 @@ export function encoderInfo(id) {
   const e = KNOWN.get(id);
   return e ? { id, label: e.label, vendor: e.vendor, codec: e.codec, hardware: e.vendor !== "cpu" } : { id, label: id, vendor: "unknown", codec: "h264", hardware: false };
 }
+
+/** How long an open stream may go without a byte out of OBS before it is called silent. */
+export const SILENT_OUTPUT_MS = 10_000;
+/** Silent outputs that weren't an encoder's fault, each retried on a fresh link, before reconnects are refused. */
+export const SILENT_RETRY_LIMIT = 1;
+
+/**
+ * What to do about a stream that is open but has put out `received` bytes. Null: it's sending. "next-encoder": a GPU
+ * encoder opened and OBS sent no frame at all (it is skipped from now on). "retry": nothing came out, but not provably
+ * the encoder's fault (x264, OBS reconnecting to the local ffmpeg, or OBS sending frames ffmpeg never passed on), so
+ * only the link starts over.
+ */
+export function silentOutputVerdict({ received, hardware, reconnecting, framesSent }) {
+  if (received > 0) return null;
+  return hardware && !reconnecting && !(framesSent > 0) ? "next-encoder" : "retry";
+}

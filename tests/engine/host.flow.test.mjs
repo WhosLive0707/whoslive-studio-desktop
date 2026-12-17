@@ -739,7 +739,7 @@ test("Record: the main picture to an MP4 on its own encoder, live or not; Clip s
   assert.deepEqual([again.ok, again.already, again.startedAt], [true, true, started.startedAt]);
   assert.equal(h.osnLog().filter((e) => e[0] === "rec-start").length, 1);
 
-  // A stream while recording: it shares track 1 and doesn't rescale the recorded picture. Clip is off (host.js
+  // A stream while recording: it shares track 1 and doesn't rescale the recorded picture. Clip is off (recording.js
   // CLIPS_ON): no replay buffer runs on the stream, so a dropped link can't hang on tearing one down.
   const relay = await startRelay();
   t.after(() => relay.wss.close());
@@ -830,7 +830,7 @@ test("a recording OBS stops on its own says why and keeps its file; a failed enc
   await h.until(() => h.events.find((e) => e.event === "closed"), 6000);
 });
 
-test("Clip still finishes when OBS doesn't say it wrote the file: the new file on disk says so", { skip: skip || "Clip is off (host.js CLIPS_ON)" }, async (t) => {
+test("Clip still finishes when OBS doesn't say it wrote the file: the new file on disk says so", { skip: skip || "Clip is off (recording.js CLIPS_ON)" }, async (t) => {
   const h = startHost({ MOCK_RB_NO_WROTE: "1" });
   t.after(() => h.child.kill());
   await h.until(() => h.events.find((e) => e.event === "hello"));
@@ -1165,4 +1165,123 @@ test("the vertical picture's selected layer gets OBS's selection box in the vert
   const newVid = log.filter((e) => e[0] === "display" && e[1] === "wl-preview-vertical").at(-1)[2];
   assert.deepEqual(log.filter((e) => e[0] === "item-video" && e[1] === NAME).at(-1), ["item-video", NAME, newVid]);
   assert.deepEqual(vsel().at(-1), ["selected", NAME, true]);
+});
+
+test("a GPU encoder that won't open: the same start goes out on the next encoder, and Studio hears which one failed", { skip }, async (t) => {
+  const h = startHost({ MOCK_ENCODER_OPEN_FAIL: "obs_nvenc_h264_tex" });
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  await h.call("setScene", scene());
+  const relay = await startRelay();
+  t.after(() => relay.wss.close());
+  const started = await h.call("startStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=a`, kbps: 6000 });
+  assert.equal(started.encoder.id, "obs_x264");
+  assert.equal(h.events.find((e) => e.event === "encoder-failed")?.data.encoder.id, "obs_nvenc_h264_tex");
+  await h.until(() => relay.got.bytes > 0);
+  assert.ok(h.osnLog().some((l) => l[0] === "encoder-release" && l[1] === "wl-video"));
+  await h.call("stopStream", {});
+  await h.until(() => h.events.find((e) => e.event === "closed"), 6000);
+});
+
+test("an ffmpeg that dies as it starts: the start tries a second one and the stream reaches the relay", { skip }, async (t) => {
+  const marker = path.join(mkdtempSync(path.join(tmpdir(), "wl-ff-")), "failed");
+  const h = startHost({ MOCK_FFMPEG_FAIL_ONCE: marker });
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  await h.call("setScene", scene());
+  const relay = await startRelay();
+  t.after(() => relay.wss.close());
+  await h.call("startStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=a`, kbps: 6000 });
+  await h.until(() => relay.got.bytes > 0);
+  assert.ok(existsSync(marker));
+  assert.ok(h.events.some((e) => e.event === "log" && /bridge exited code=1 .*try 1 of 2/.test(e.data.msg)));
+  assert.equal(h.events.filter((e) => e.event === "closed").length, 0);
+  await h.call("stopStream", {});
+});
+
+test("a GPU encoder that opens but sends nothing: after 10 s the link closes, and the reconnect uses the next encoder", { skip }, async (t) => {
+  const marker = path.join(mkdtempSync(path.join(tmpdir(), "wl-ff-")), "silent");
+  const h = startHost({ MOCK_FFMPEG_SILENT_ONCE: marker, MOCK_SILENT_ENCODER: "obs_nvenc_h264_tex" });
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  await h.call("setScene", scene());
+  const relay = await startRelay();
+  t.after(() => relay.wss.close());
+  const first = await h.call("startStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=a`, kbps: 6000 });
+  assert.equal(first.encoder.id, "obs_nvenc_h264_tex");
+  const closed = await h.until(() => h.events.find((e) => e.event === "closed"), 15000);
+  assert.equal(closed.data.code, 4500);
+  assert.equal(closed.data.why, "output:silent");
+  assert.equal(h.events.find((e) => e.event === "encoder-failed")?.data.encoder.id, "obs_nvenc_h264_tex");
+  assert.equal(relay.got.bytes, 0);
+  const again = await h.call("reconnectStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=b` });
+  assert.equal(again.encoder.id, "obs_x264");
+  await h.until(() => relay.got.bytes > 0);
+  await h.call("stopStream", {});
+});
+
+test("nothing comes out even on x264: one fresh link more, then reconnects are refused so Studio ends the stream", { skip }, async (t) => {
+  const h = startHost({ MOCK_FFMPEG_SILENT: "1" });
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  await h.call("setScene", scene());
+  const relay = await startRelay();
+  t.after(() => relay.wss.close());
+  const url = (tok) => `ws://127.0.0.1:${relay.port}/ingest?t=${tok}`;
+  await h.call("startStream", { url: url("a"), kbps: 6000, prefer: "obs_x264" });
+  await h.until(() => h.events.filter((e) => e.event === "closed").length === 1, 15000);
+  assert.equal(h.events.filter((e) => e.event === "encoder-failed").length, 0); // x264 isn't skipped
+  await h.call("reconnectStream", { url: url("b") });
+  await h.until(() => h.events.filter((e) => e.event === "closed").length === 2, 15000);
+  await assert.rejects(h.call("reconnectStream", { url: url("c") }), /Engine output failed: no video/);
+  // A new Go Live starts afresh.
+  await h.call("startStream", { url: url("d"), kbps: 6000, prefer: "obs_x264" });
+  await h.call("stopStream", {});
+});
+
+test("a reconnect after the link closed streams as Go Live asked: the streamer's encoder pick and bitrate hold", { skip }, async (t) => {
+  const marker = path.join(mkdtempSync(path.join(tmpdir(), "wl-ff-")), "silent");
+  const h = startHost({ MOCK_FFMPEG_SILENT_ONCE: marker });
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  await h.call("setScene", scene());
+  const relay = await startRelay();
+  t.after(() => relay.wss.close());
+  await h.call("startStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=a`, kbps: 3500, prefer: "obs_x264" });
+  await h.until(() => h.events.find((e) => e.event === "closed"), 15000);
+  const again = await h.call("reconnectStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=b` });
+  assert.equal(again.encoder.id, "obs_x264");
+  // OBS's output starts once the relay link opens.
+  const starts = await h.until(() => {
+    const s = h.osnLog().filter((l) => l[0] === "stream-start");
+    return s.length === 2 && s;
+  });
+  assert.deepEqual(starts.map((l) => [l[2], l[3].bitrate]), [["obs_x264", 3500], ["obs_x264", 3500]]);
+  await h.until(() => relay.got.bytes > 0);
+  await h.call("stopStream", {});
+});
+
+test("OBS sends frames but nothing comes out of ffmpeg: the link starts over and the GPU encoder is kept", { skip }, async (t) => {
+  const marker = path.join(mkdtempSync(path.join(tmpdir(), "wl-ff-")), "silent");
+  const h = startHost({ MOCK_FFMPEG_SILENT_ONCE: marker });
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  await h.call("setScene", scene());
+  const relay = await startRelay();
+  t.after(() => relay.wss.close());
+  await h.call("startStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=a`, kbps: 6000 });
+  const closed = await h.until(() => h.events.find((e) => e.event === "closed"), 15000);
+  assert.equal(closed.data.why, "output:silent");
+  assert.equal(h.events.filter((e) => e.event === "encoder-failed").length, 0);
+  assert.ok(h.events.some((e) => e.event === "log" && /OBS sent 600 frames/.test(e.data.msg)));
+  const again = await h.call("reconnectStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=b` });
+  assert.equal(again.encoder.id, "obs_nvenc_h264_tex");
+  await h.until(() => relay.got.bytes > 0);
+  await h.call("stopStream", {});
 });
