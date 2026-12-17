@@ -1614,8 +1614,12 @@ async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, 
     s.reconnect = rc;
     const net = osn.NetworkFactory.create();
     net.bindIP = "default";
-    // OBS's dynamic bitrate: a congested upload lowers the encoder's bitrate instead of dropping frames.
-    net.enableDynamicBitrate = true;
+    // No dynamic bitrate. On a congested upload it changes the encoder's bitrate mid-stream, and a hardware encoder
+    // can stop for good right after a change: in four failed streams on Dec 16 (Intel Arc, QuickSync), the encoder put
+    // out no more frames after the last change, the stream sat at 0 kbps, and stopping it froze the engine ("The app's
+    // engine froze"). OBS's developers advise it off for streams that drop to 0 kbps. OBS drops frames properly
+    // instead, and the relay link still eases off the upload (relay.js).
+    net.enableDynamicBitrate = false;
     net.enableOptimizations = false;
     net.enableLowLatency = false;
     s.network = net;
