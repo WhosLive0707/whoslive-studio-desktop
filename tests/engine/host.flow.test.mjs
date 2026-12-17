@@ -1203,7 +1203,7 @@ test("an ffmpeg that dies as it starts: the start tries a second one and the str
 
 test("a GPU encoder that opens but sends nothing: after 10 s the link closes, and the reconnect uses the next encoder", { skip }, async (t) => {
   const marker = path.join(mkdtempSync(path.join(tmpdir(), "wl-ff-")), "silent");
-  const h = startHost({ MOCK_FFMPEG_SILENT_ONCE: marker });
+  const h = startHost({ MOCK_FFMPEG_SILENT_ONCE: marker, MOCK_SILENT_ENCODER: "obs_nvenc_h264_tex" });
   t.after(() => h.child.kill());
   await h.until(() => h.events.find((e) => e.event === "hello"));
   await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
@@ -1262,6 +1262,26 @@ test("a reconnect after the link closed streams as Go Live asked: the streamer's
     return s.length === 2 && s;
   });
   assert.deepEqual(starts.map((l) => [l[2], l[3].bitrate]), [["obs_x264", 3500], ["obs_x264", 3500]]);
+  await h.until(() => relay.got.bytes > 0);
+  await h.call("stopStream", {});
+});
+
+test("OBS sends frames but nothing comes out of ffmpeg: the link starts over and the GPU encoder is kept", { skip }, async (t) => {
+  const marker = path.join(mkdtempSync(path.join(tmpdir(), "wl-ff-")), "silent");
+  const h = startHost({ MOCK_FFMPEG_SILENT_ONCE: marker });
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  await h.call("setScene", scene());
+  const relay = await startRelay();
+  t.after(() => relay.wss.close());
+  await h.call("startStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=a`, kbps: 6000 });
+  const closed = await h.until(() => h.events.find((e) => e.event === "closed"), 15000);
+  assert.equal(closed.data.why, "output:silent");
+  assert.equal(h.events.filter((e) => e.event === "encoder-failed").length, 0);
+  assert.ok(h.events.some((e) => e.event === "log" && /OBS sent 600 frames/.test(e.data.msg)));
+  const again = await h.call("reconnectStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=b` });
+  assert.equal(again.encoder.id, "obs_nvenc_h264_tex");
   await h.until(() => relay.got.bytes > 0);
   await h.call("stopStream", {});
 });

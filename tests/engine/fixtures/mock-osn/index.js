@@ -149,8 +149,11 @@ class Scene {
 class Streaming {
   constructor() {
     this.droppedFrames = 0;
-    this.totalFrames = 600;
     this.kbitsPerSec = 6000;
+  }
+  // MOCK_SILENT_ENCODER=<id>: that encoder opens but OBS sends no frame (a GPU encoder that produces nothing).
+  get totalFrames() {
+    return process.env.MOCK_SILENT_ENCODER === this.videoEncoder?.id ? 0 : 600;
   }
   start() {
     this.started = true;

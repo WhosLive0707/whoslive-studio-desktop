@@ -41,4 +41,7 @@ test("a silent output: a GPU encoder that produced nothing is skipped; otherwise
   // OBS still trying to reach the local ffmpeg: the encoder isn't to blame.
   assert.equal(silentOutputVerdict({ received: 0, hardware: true, reconnecting: true }), "retry");
   assert.equal(silentOutputVerdict({ received: 0, hardware: false, reconnecting: false }), "retry");
+  // OBS sent frames that never came out of ffmpeg: the bridge, not the encoder.
+  assert.equal(silentOutputVerdict({ received: 0, hardware: true, reconnecting: false, framesSent: 120 }), "retry");
+  assert.equal(silentOutputVerdict({ received: 0, hardware: true, reconnecting: false, framesSent: 0 }), "next-encoder");
 });

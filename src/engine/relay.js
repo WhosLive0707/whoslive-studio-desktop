@@ -85,6 +85,7 @@ export class RelayLink extends EventEmitter {
     this.bytes = 0;
     /** Bytes ffmpeg has handed over: what OBS has actually put out. */
     this.received = 0;
+    this.firstByteAt = 0;
     this.pending = [];
     this.timer = null;
   }
@@ -117,6 +118,8 @@ export class RelayLink extends EventEmitter {
   /** One ffmpeg on a fresh port. Null once it has stayed up long enough to listen; why it didn't, otherwise. */
   async startBridge() {
     this.port = await freePort();
+    // Shut while a port was found: no ffmpeg (one with -listen 1 would wait forever for OBS).
+    if (this.closed) return null;
     const proc = this.spawn(this.ffmpeg, bridgeArgs(this.port, this.key), { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     this.proc = proc;
     let errText = "";
@@ -144,6 +147,7 @@ export class RelayLink extends EventEmitter {
     );
     proc.stdout.on("data", (chunk) => {
       if (this.proc !== proc) return;
+      this.firstByteAt ||= Date.now();
       this.received += chunk.byteLength;
       this.send(chunk);
     });

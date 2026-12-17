@@ -1596,6 +1596,7 @@ async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, 
       out.streaming.start();
       emitFor(canvas, "open", { encoder: out.info });
       startClips(out);
+      out.openAt = Date.now();
       out.silentTimer = setTimeout(() => checkSilentOutput(out), SILENT_OUTPUT_MS);
     } catch (e) {
       log("output", "error", e?.message ?? e);
@@ -1698,14 +1699,21 @@ function releaseEncoder(encoder) {
 function checkSilentOutput(out) {
   out.silentTimer = null;
   if (out.stopping || out.link.closed || st.outs.get(out.canvas) !== out) return;
-  const verdict = silentOutputVerdict({ received: out.link.received, hardware: out.info.hardware, reconnecting: !!out.reconnecting });
+  let framesSent = 0;
+  try {
+    framesSent = Number(out.streaming?.totalFrames) || 0;
+  } catch {
+    /* engine going down */
+  }
+  const verdict = silentOutputVerdict({ received: out.link.received, hardware: out.info.hardware, reconnecting: !!out.reconnecting, framesSent });
   if (!verdict) {
     st.silentRetries.delete(out.canvas);
+    if (out.link.firstByteAt && out.openAt) log("output", "info", `first video ${out.link.firstByteAt - out.openAt} ms after the relay opened (${out.info.id})`);
     return;
   }
   if (verdict === "retry") st.silentRetries.set(out.canvas, (st.silentRetries.get(out.canvas) ?? 0) + 1);
   if (verdict === "next-encoder") encoderFailed(out.canvas, out.info.id, `sent no video in ${SILENT_OUTPUT_MS / 1000} s`);
-  else log("output", "error", `no video in ${SILENT_OUTPUT_MS / 1000} s (${out.info.id}${out.reconnecting ? ", OBS reconnecting" : ""})`);
+  else log("output", "error", `no video in ${SILENT_OUTPUT_MS / 1000} s (${out.info.id}, OBS sent ${framesSent} frames${out.reconnecting ? ", OBS reconnecting" : ""})`);
   out.link.shut(4500, "Engine output stopped", "output:silent");
 }
 
@@ -1743,6 +1751,9 @@ function stopOutput(force, out) {
 function stopStream({ canvas } = {}) {
   const out = st.outs.get(canvasOf(canvas));
   if (!out) return { ok: true };
+  // The streamer ended it: a silence now says nothing about the encoder.
+  if (out.silentTimer) clearTimeout(out.silentTimer);
+  out.silentTimer = null;
   out.link.end(); // the relay ends each platform cleanly; "closed" follows and stops the output
   return { ok: true };
 }
