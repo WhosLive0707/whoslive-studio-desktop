@@ -397,7 +397,9 @@ module.exports = {
     types: () => ["obs_x264", "obs_nvenc_h264_tex"],
     create: (id, name, settings) => {
       log.push(["encoder", id, name]);
-      return { id, name, settings, lastError: "", release() { log.push(["encoder-release", name]); } };
+      // MOCK_ENCODER_OPEN_FAIL=<id>: that encoder won't open (a GPU encoder that's busy or refused by its driver).
+      const lastError = process.env.MOCK_ENCODER_OPEN_FAIL === id ? "Failed to open NVENC codec: Resource temporarily unavailable" : "";
+      return { id, name, settings, lastError, release() { log.push(["encoder-release", name]); } };
     },
   },
   AudioTrackFactory: {

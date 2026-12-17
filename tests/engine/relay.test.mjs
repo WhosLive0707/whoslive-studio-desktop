@@ -102,3 +102,61 @@ test("not a relay address: refused before anything starts", async () => {
   const link = new RelayLink({ ffmpeg: "ffmpeg.exe", url: "wss://evil.example/x", kbps: 6000, WebSocketImpl: FakeWS, spawnImpl: fakeSpawn });
   await assert.rejects(link.start(), /Not a WhosLive relay/);
 });
+
+/** A spawn whose first `failures` ffmpegs die at once (exit 1, or a spawn error), and later ones keep running. */
+function flakySpawn(failures, how = "exit") {
+  let n = 0;
+  const spawn = () => {
+    const p = fakeSpawn();
+    if (n++ < failures)
+      setTimeout(() => {
+        if (how === "error") p.emit("error", Object.assign(new Error("spawn EACCES"), { code: "EACCES" }));
+        else {
+          p.stderr.write("bind failed");
+          p.emit("exit", 1);
+        }
+      }, 5);
+    return p;
+  };
+  spawn.count = () => n;
+  return spawn;
+}
+
+test("an ffmpeg that dies as it starts is started once more on a fresh port, and the link carries on", async () => {
+  const spawn = flakySpawn(1);
+  const logs = [];
+  const link = new RelayLink({ ffmpeg: "ffmpeg.exe", url: "ws://127.0.0.1:9/ingest?t=tok", kbps: 6000, WebSocketImpl: FakeWS, spawnImpl: spawn, log: (...a) => logs.push(a.join(" ")) });
+  let closed = null;
+  link.on("closed", (c) => (closed = c));
+  await link.prepare();
+  assert.equal(spawn.count(), 2);
+  assert.equal(closed, null);
+  assert.ok(logs.some((l) => /bridge exited code=1 bind failed \(try 1 of 2\)/.test(l)));
+  link.shut(1000, "done");
+});
+
+test("an ffmpeg that dies twice: the start fails with the bridge's reason and its fixed label", async () => {
+  const link = new RelayLink({ ffmpeg: "ffmpeg.exe", url: "ws://127.0.0.1:9/ingest?t=tok", kbps: 6000, WebSocketImpl: FakeWS, spawnImpl: flakySpawn(2) });
+  const closed = new Promise((r) => link.on("closed", r));
+  await assert.rejects(link.prepare(), /^Error: Local stream bridge stopped$/);
+  const c = await closed;
+  assert.equal(c.code, 4500);
+  assert.equal(c.why, "bridge:exit:1");
+});
+
+test("an ffmpeg Windows won't run (antivirus): the start says the bridge couldn't start", async () => {
+  const link = new RelayLink({ ffmpeg: "ffmpeg.exe", url: "ws://127.0.0.1:9/ingest?t=tok", kbps: 6000, WebSocketImpl: FakeWS, spawnImpl: flakySpawn(2, "error") });
+  const closed = new Promise((r) => link.on("closed", r));
+  await assert.rejects(link.prepare(), /couldn't start/);
+  assert.equal((await closed).why, "bridge:spawn");
+});
+
+test("a link counts what ffmpeg hands over, from the first byte", async () => {
+  const link = new RelayLink({ ffmpeg: "ffmpeg.exe", url: "ws://127.0.0.1:9/ingest?t=tok", kbps: 6000, WebSocketImpl: FakeWS, spawnImpl: fakeSpawn });
+  await link.prepare();
+  assert.equal(link.received, 0);
+  fakeSpawn.last.stdout.write(Buffer.alloc(100));
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(link.received, 100);
+  link.shut(1000, "done");
+});

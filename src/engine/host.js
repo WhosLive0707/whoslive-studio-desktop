@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { open as openFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { encoderInfo, encoderSettings, pickEncoder } from "./encoders.js";
+import { encoderInfo, encoderSettings, pickEncoder, SILENT_OUTPUT_MS, SILENT_RETRY_LIMIT, silentOutputVerdict } from "./encoders.js";
 import { ALIGN, BOUNDS, itemTransform, levelToFactor, sameTransform, smoothFactor } from "./layout.js";
 import { roundAspect, roundMaskPng } from "./maskImage.js";
 import { materializeSource, winMediaDir } from "./mediaFiles.js";
@@ -91,6 +91,10 @@ const st = {
   // Studio took the vertical picture away while the output window showed it: it goes once that window closes.
   vOffPending: false,
   failedEncoders: [],
+  /** Per picture: silent outputs this broadcast that weren't an encoder's fault (each one a fresh link). */
+  silentRetries: new Map(),
+  /** Per picture: what its Go Live asked for, so a reconnect streams the same. */
+  streamArgs: new Map(),
   timers: [],
   // Inputs a scene switch took out of every picture, kept alive (as OBS keeps a source that's in another scene) so
   // switching back reuses them instead of tearing down and restarting cameras, game captures and browser pages.
@@ -1551,8 +1555,14 @@ async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, 
   const canvas = canvasOf(which);
   if (st.outs.has(canvas) && !reconnect) throw new Error("Already live");
   if (canvas === "vertical" && !st.vctx) throw new Error("The vertical picture isn't set up");
+  if (!reconnect) {
+    st.silentRetries.delete(canvas);
+    st.streamArgs.set(canvas, { kbps, audioKbps, prefer, width, height });
+  }
+  // Nothing came out even on a fresh link: Studio's reconnects now fail, so it ends the stream and says so.
+  else if ((st.silentRetries.get(canvas) ?? 0) > SILENT_RETRY_LIMIT) throw new Error("Engine output failed: no video");
   const osn = st.osn;
-  const enc = pickEncoder(osn.VideoEncoderFactory.types(), { prefer, failed: st.failedEncoders });
+  let enc = pickEncoder(osn.VideoEncoderFactory.types(), { prefer, failed: st.failedEncoders });
   if (!enc) throw new Error("No video encoder is available on this PC.");
   const plan = canvas === "vertical" ? st.vplan : st.plan;
   const ctx = canvas === "vertical" ? st.vctx : st.ctx;
@@ -1586,14 +1596,26 @@ async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, 
       out.streaming.start();
       emitFor(canvas, "open", { encoder: out.info });
       startClips(out);
+      out.silentTimer = setTimeout(() => checkSilentOutput(out), SILENT_OUTPUT_MS);
     } catch (e) {
       log("output", "error", e?.message ?? e);
-      link.shut(4500, "The engine couldn't start the stream");
+      link.shut(4500, "The engine couldn't start the stream", "output:start");
     }
   });
   try {
-    out.encoder = osn.VideoEncoderFactory.create(enc.id, canvas === "vertical" ? "wl-video-vertical" : "wl-video", encoderSettings(enc.id, { kbps }));
-    if (out.encoder.lastError) throw new Error(out.encoder.lastError);
+    // A GPU encoder that won't open (busy, or its driver refuses) is skipped for the next one, as OBS falls back.
+    for (;;) {
+      out.encoder = osn.VideoEncoderFactory.create(enc.id, canvas === "vertical" ? "wl-video-vertical" : "wl-video", encoderSettings(enc.id, { kbps }));
+      if (!out.encoder.lastError) break;
+      const why = out.encoder.lastError;
+      releaseEncoder(out.encoder);
+      out.encoder = null;
+      encoderFailed(canvas, enc.id, `couldn't open: ${why}`);
+      const next = pickEncoder(osn.VideoEncoderFactory.types(), { failed: st.failedEncoders });
+      if (!next) throw new Error(`${enc.id}: ${why}`);
+      enc = next;
+      out.info = encoderInfo(enc.id);
+    }
     // One sound for both pictures: the engine mixes once.
     ensureAudioTrack(audioKbps);
     const s = osn.AdvancedStreamingFactory.create();
@@ -1642,20 +1664,55 @@ async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, 
 
 function onSignal(out, sig) {
   emitFor(out.canvas, "output", { signal: sig?.signal, code: sig?.code, error: sig?.error ? String(sig.error).slice(0, 300) : "" });
+  // OBS couldn't reach the local ffmpeg and is retrying: a silent output is then not the encoder's fault.
+  if (sig?.signal === "reconnect") out.reconnecting = true;
   if (sig?.signal !== "stop" || out.stopping) return;
   if (sig.code === -8 || sig.code === -65) {
     // The encoder failed (a busy or outdated GPU encoder): the next start uses the next one, like OBS falls back.
-    if (!st.failedEncoders.includes(out.info.id)) st.failedEncoders.push(out.info.id);
-    log("encoder", "error", `${out.info.id} failed (${sig.code}) ${sig.error ?? ""}`);
-    emitFor(out.canvas, "encoder-failed", { encoder: out.info, outdatedDriver: sig.code === -65 });
+    encoderFailed(out.canvas, out.info.id, `failed (${sig.code}) ${sig.error ?? ""}`, sig.code === -65);
   }
   // OBS gave up on the local publish: close the relay link so Studio reconnects with a fresh token (as it does for
   // the browser encoder); the relay holds the platforms meanwhile.
-  out.link.shut(4500, "Engine output stopped");
+  out.link.shut(4500, "Engine output stopped", Number.isInteger(sig.code) && Math.abs(sig.code) < 10_000 ? `obs:${sig.code}` : undefined);
+}
+
+/** This session's starts and reconnects skip the encoder from now on, and Studio hears which one failed. */
+function encoderFailed(canvas, id, detail, outdatedDriver = false) {
+  if (!st.failedEncoders.includes(id)) st.failedEncoders.push(id);
+  log("encoder", "error", `${id} ${detail}`.slice(0, 500));
+  emitFor(canvas, "encoder-failed", { encoder: encoderInfo(id), outdatedDriver });
+}
+
+function releaseEncoder(encoder) {
+  try {
+    encoder?.release();
+  } catch {
+    /* gone */
+  }
+}
+
+/**
+ * The stream is open but nothing came out of OBS. A GPU encoder that opened and then produced nothing is skipped (the
+ * reconnect Studio makes after the close uses the next one); either way a fresh link tries again.
+ */
+function checkSilentOutput(out) {
+  out.silentTimer = null;
+  if (out.stopping || out.link.closed || st.outs.get(out.canvas) !== out) return;
+  const verdict = silentOutputVerdict({ received: out.link.received, hardware: out.info.hardware, reconnecting: !!out.reconnecting });
+  if (!verdict) {
+    st.silentRetries.delete(out.canvas);
+    return;
+  }
+  if (verdict === "retry") st.silentRetries.set(out.canvas, (st.silentRetries.get(out.canvas) ?? 0) + 1);
+  if (verdict === "next-encoder") encoderFailed(out.canvas, out.info.id, `sent no video in ${SILENT_OUTPUT_MS / 1000} s`);
+  else log("output", "error", `no video in ${SILENT_OUTPUT_MS / 1000} s (${out.info.id}${out.reconnecting ? ", OBS reconnecting" : ""})`);
+  out.link.shut(4500, "Engine output stopped", "output:silent");
 }
 
 function stopOutput(force, out) {
   if (!out) return;
+  if (out.silentTimer) clearTimeout(out.silentTimer);
+  out.silentTimer = null;
   // Clip runs on this stream's encoder: it goes first, before that encoder is released.
   if (st.clip?.out === out) stopClips("The stream ended, so the clip couldn't be saved.");
   out.stopping = true;
@@ -1693,14 +1750,15 @@ function stopStream({ canvas } = {}) {
 async function reconnectStream({ url, canvas: which }) {
   const canvas = canvasOf(which);
   const prev = st.outs.get(canvas);
-  const kbps = prev ? prev.kbps : 6000;
+  // The stream as Studio started it (bitrate, size, encoder pick): a reconnect after a close finds no output left.
+  const args = st.streamArgs.get(canvas) ?? { kbps: prev ? prev.kbps : 6000 };
   if (prev) {
     prev.link.removeAllListeners("closed");
     prev.link.shut(4000, "reconnecting");
     stopOutput(false, prev);
     st.outs.delete(canvas);
   }
-  return startStream({ url, kbps, reconnect: true, canvas });
+  return startStream({ ...args, url, reconnect: true, canvas });
 }
 
 /* ---------------- Record and Clip (recording.js) ---------------- */
