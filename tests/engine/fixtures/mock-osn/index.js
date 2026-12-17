@@ -23,6 +23,7 @@ let hostCode = 0;
 const path = require("node:path");
 let workDir = "";
 let browserLoaded = false;
+let connectFails = 0;
 const browserDll = () => path.join(workDir, "obs-plugins", "64bit", "obs-browser.dll");
 
 class Input {
@@ -151,9 +152,14 @@ class Streaming {
     this.droppedFrames = 0;
     this.kbitsPerSec = 6000;
   }
-  // MOCK_SILENT_ENCODER=<id>: that encoder opens but OBS sends no frame (a GPU encoder that produces nothing).
+  // MOCK_SILENT_ENCODER=<id>: that encoder opens but OBS sends no frame (a GPU encoder that produces nothing). A failed
+  // start below sets the count itself.
   get totalFrames() {
+    if (this.framesSet !== undefined) return this.framesSet;
     return process.env.MOCK_SILENT_ENCODER === this.videoEncoder?.id ? 0 : 600;
+  }
+  set totalFrames(n) {
+    this.framesSet = n;
   }
   start() {
     this.started = true;
@@ -162,6 +168,19 @@ class Streaming {
     // MOCK_NVENC_FAIL: the GPU encoder fails right after starting (a busy or outdated NVENC), like OBS reports it.
     if (process.env.MOCK_NVENC_FAIL && this.videoEncoder.id === "obs_nvenc_h264_tex")
       setTimeout(() => this.signalHandler?.({ type: "streaming", signal: "stop", code: -8, error: "NVENC session limit" }), 40);
+    // MOCK_CONNECT_FAIL=<n>: the first n starts can't reach the local listener: OBS's "couldn't connect", -2, before a
+    // single frame.
+    if (connectFails < Number(process.env.MOCK_CONNECT_FAIL ?? 0)) {
+      connectFails += 1;
+      this.totalFrames = 0;
+      setTimeout(() => this.signalHandler?.({ type: "streaming", signal: "stop", code: -2, error: "Couldn't connect" }), 20);
+    }
+    // MOCK_START_FAIL=<code>: the GPU encoder never starts, and OBS stops the output with that code before a single frame
+    // goes out (OBS's general error, -4, when NVENC/AMF/QuickSync won't open on this PC).
+    if (process.env.MOCK_START_FAIL && this.videoEncoder.id === "obs_nvenc_h264_tex") {
+      this.totalFrames = 0;
+      setTimeout(() => this.signalHandler?.({ type: "streaming", signal: "stop", code: Number(process.env.MOCK_START_FAIL), error: "Starting the output failed" }), 20);
+    }
   }
   stop() {
     this.started = false;
