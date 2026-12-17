@@ -245,6 +245,114 @@ test("a failed GPU encoder: the link closes for a reconnect, and the reconnect u
   await h.until(() => h.events.filter((e) => e.event === "closed").length === 2, 6000);
 });
 
+test("a GPU encoder that never starts: OBS stops before a frame, the close says why, and the reconnect uses the next encoder", { skip }, async (t) => {
+  const h = startHost({ MOCK_START_FAIL: "-4" });
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  await h.call("setScene", scene());
+  const relay = await startRelay();
+  t.after(() => relay.wss.close());
+  const first = await h.call("startStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=a`, kbps: 6000 });
+  assert.equal(first.encoder.id, "obs_nvenc_h264_tex");
+  const failed = await h.until(() => h.events.find((e) => e.event === "encoder-failed"));
+  assert.equal(failed.data.encoder.id, "obs_nvenc_h264_tex");
+  const closed = await h.until(() => h.events.find((e) => e.event === "closed"));
+  assert.equal(closed.data.code, 4500);
+  assert.equal(closed.data.why, "obs:-4");
+  // The stop is in the app's log with OBS's code and how many frames went out.
+  const logged = await h.until(() => h.events.find((e) => e.event === "log" && /stopped code=-4 frames=0/.test(e.data?.msg ?? "")));
+  assert.equal(logged.data.level, "error");
+  const again = await h.call("reconnectStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=b` });
+  assert.equal(again.encoder.id, "obs_x264");
+  await h.until(() => relay.got.urls.length === 2 && relay.got.bytes > 0);
+  await h.call("stopStream", {});
+  await h.until(() => h.events.filter((e) => e.event === "closed").length === 2, 6000);
+});
+
+test("encoders an earlier engine found broken this session are skipped from the first start", { skip }, async (t) => {
+  const h = startHost();
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test", failedEncoders: ["obs_nvenc_h264_tex", "not-an-encoder"] });
+  await h.call("setScene", scene());
+  const relay = await startRelay();
+  t.after(() => relay.wss.close());
+  const first = await h.call("startStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=a`, kbps: 6000 });
+  assert.equal(first.encoder.id, "obs_x264");
+  await h.call("stopStream", {});
+  await h.until(() => h.events.find((e) => e.event === "closed"), 6000);
+});
+
+test("ffmpeg.exe can't run on this PC: the same Go Live starts on the built-in bridge, and later streams stay on it", { skip }, async (t) => {
+  const h = startHost({ MOCK_FFMPEG_FAIL: "1" });
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  await h.call("setScene", scene());
+  const relay = await startRelay();
+  t.after(() => relay.wss.close());
+  const first = await h.call("startStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=a`, kbps: 6000 });
+  assert.equal(first.encoder.id, "obs_nvenc_h264_tex");
+  const open = await h.until(() => h.events.find((e) => e.event === "open"));
+  assert.equal(open.data.bridge, "js");
+  // The app hears it, to remember for a restarted engine; Studio never saw the failed try as a closed stream.
+  assert.ok(h.events.some((e) => e.event === "bridge" && e.data?.kind === "js"));
+  assert.equal(h.events.filter((e) => e.event === "closed").length, 0);
+  assert.ok(h.events.some((e) => e.event === "log" && /built-in bridge/.test(e.data?.msg ?? "")));
+  // OBS publishes to the app itself: rtmp://127.0.0.1:<port>/live with the link's key, and one token reached the relay.
+  const started = h.osnLog().filter((l) => l[0] === "stream-start");
+  assert.match(started.at(-1)[1], /^rtmp:\/\/127\.0\.0\.1:\d+\/live$/);
+  assert.equal(relay.got.urls.length, 1);
+  // A reconnect (a fresh token) goes straight to the built-in bridge.
+  const again = await h.call("reconnectStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=b` });
+  assert.equal(again.encoder.id, "obs_nvenc_h264_tex");
+  await h.until(() => h.events.filter((e) => e.event === "open").length === 2);
+  assert.equal(h.events.filter((e) => e.event === "open")[1].data.bridge, "js");
+  await h.call("stopStream", {});
+  await h.until(() => h.events.some((e) => e.event === "closed"), 6000);
+});
+
+test("ffmpeg.exe runs but OBS can't reach it: the stream closes with OBS's reason and the reconnect uses the built-in bridge", { skip }, async (t) => {
+  const h = startHost({ MOCK_FFMPEG_SILENT: "1", MOCK_CONNECT_FAIL: "1" });
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  await h.call("setScene", scene());
+  const relay = await startRelay();
+  t.after(() => relay.wss.close());
+  await h.call("startStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=a`, kbps: 6000 });
+  const closed = await h.until(() => h.events.find((e) => e.event === "closed"));
+  assert.equal(closed.data.code, 4500);
+  assert.equal(closed.data.why, "obs:-2");
+  assert.equal(h.events.find((e) => e.event === "open").data.bridge, "ffmpeg");
+  assert.ok(h.events.some((e) => e.event === "bridge" && e.data?.kind === "js"));
+  assert.ok(h.events.some((e) => e.event === "log" && /can't be used on this PC \(obs:-2\)/.test(e.data?.msg ?? "")));
+  await h.call("reconnectStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=b` });
+  await h.until(() => h.events.filter((e) => e.event === "open").length === 2);
+  assert.equal(h.events.filter((e) => e.event === "open")[1].data.bridge, "js");
+  await h.call("stopStream", {});
+  await h.until(() => h.events.filter((e) => e.event === "closed").length === 2, 6000);
+});
+
+test("an engine the app told ffmpeg.exe is unusable starts straight on the built-in bridge", { skip }, async (t) => {
+  const h = startHost({ MOCK_FFMPEG_FAIL: "1" });
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test", bridge: "js" });
+  await h.call("setScene", scene());
+  const relay = await startRelay();
+  t.after(() => relay.wss.close());
+  await h.call("startStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=a`, kbps: 6000 });
+  const open = await h.until(() => h.events.find((e) => e.event === "open"));
+  assert.equal(open.data.bridge, "js");
+  // Nothing to switch: no second try, no "bridge" event.
+  assert.equal(h.events.filter((e) => e.event === "bridge").length, 0);
+  assert.equal(relay.got.urls.length, 1);
+  await h.call("stopStream", {});
+  await h.until(() => h.events.some((e) => e.event === "closed"), 6000);
+});
+
 test("the vertical picture: its own canvas and layers, the main picture's copies, its own stream, then gone", { skip }, async (t) => {
   const h = startHost();
   t.after(() => h.child.kill());
