@@ -201,6 +201,8 @@ test("Studio drives OBS: scene, devices, mixer, preview, then a stream that reac
   const out = h.osnLog().find((e) => e[0] === "stream-start");
   assert.match(out[1], /^rtmp:\/\/127\.0\.0\.1:\d+\/live$/);
   assert.deepEqual(out[3], { rate_control: "cbr", bitrate: 6000, keyint_sec: 2 });
+  // No dynamic bitrate: changing the encoder's bitrate mid-stream can stop a hardware encoder for good.
+  assert.deepEqual(out[4], { dynamicBitrate: false });
   assert.match(relay.got.urls[0], /t=tok&a=aac$/);
   await h.until(() => relay.got.bytes > 8000);
   assert.deepEqual([...relay.got.firstBytes], [0x1a, 0x45, 0xdf, 0xa3]); // the stream starts with its Matroska header
