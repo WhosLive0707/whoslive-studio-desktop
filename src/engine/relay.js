@@ -6,7 +6,8 @@
 // platform keys (which never reach this PC) and billing are exactly as they are today. Nothing is re-encoded.
 //
 // Congestion: when the upload can't keep up, reading from ffmpeg pauses, so ffmpeg stops reading OBS's RTMP, so
-// OBS sees a congested connection and does what OBS does: dynamic bitrate first, then dropping frames properly.
+// OBS sees a congested connection and drops frames properly. Its dynamic bitrate stays off (host.js): changing the
+// encoder's bitrate mid-stream can stop a hardware encoder for good.
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
