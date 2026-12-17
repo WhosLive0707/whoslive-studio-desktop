@@ -264,7 +264,7 @@ function setUpBridge() {
     client.setOwner(owner);
     const result = await client.call(String(type), type === "preview" ? client.previewArgs(owner, args ?? {}) : args ?? {});
     // An engine that started (again, after a crash): the open output window gets its picture back.
-    if (type === "init") output.place();
+    if (type === "init" || type === "restart") output.place();
     return result;
   });
   // The vertical picture's own window, for TikTok LIVE Studio's Window capture: open (or bring forward), close, or

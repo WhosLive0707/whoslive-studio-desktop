@@ -14,6 +14,7 @@ Studio (web page in the app)  --whosliveDesktop.engine-->  app main process (src
                                     obs-studio-node --> obs64.exe (libobs: capture, scene, encoders)
                                                                | RTMP to 127.0.0.1, random key
                                                      ffmpeg -c copy -> live Matroska
+                                                     (or the built-in bridge when ffmpeg.exe can't run)
                                                                | WebSocket, the same token and messages
                                                      wss://relay.whoslive.io (unchanged) -> every platform
 ```
@@ -25,6 +26,18 @@ Studio (web page in the app)  --whosliveDesktop.engine-->  app main process (src
 - **The relay doesn't change.** OBS publishes RTMP to an ffmpeg on this PC. ffmpeg rewraps the stream as Matroska
   (nothing is re-encoded), and its bytes go up the same WebSocket, with the same token and messages, that the browser
   encoder uses. Platform keys never reach this PC, and billing, hold/resume and limits work as they do today.
+- **When ffmpeg.exe can't run, the app does its job itself.** Antivirus can block or remove the bundled ffmpeg.exe
+  (every release re-signs it, so it looks new to them each time). The built-in bridge (src/engine/rtmpBridge.js,
+  rtmpSession.js, mkvLive.js) is a small RTMP receiver inside the engine host: OBS's own RTMP output publishes to it
+  on 127.0.0.1 with the link's random key, and it rewraps the same H.264 and AAC, untouched, as the same live Matroska
+  (clusters of at most half a second). The engine switches to it when ffmpeg.exe couldn't start or stopped before OBS
+  sent it anything, twice in a row (relay.js starts a second ffmpeg first; `ffmpegUnusable`): that Go Live starts again
+  on it at once, Studio never sees the failed try, every later stream uses it, and the app remembers it if the engine
+  restarts. It also switches when ffmpeg.exe
+  runs but OBS can't reach it (OBS's "couldn't connect", -2, with nothing received: security software that blocks its
+  port); that stream closes as usual and Studio's reconnect goes out on the built-in bridge. Everyone whose ffmpeg.exe works
+  keeps it. The `open` event says which one a stream uses (`bridge: "ffmpeg"` or `"js"`), and the switch goes to
+  app-events.log. CI's real-engine smoke test streams through it too (scripts/engine-smoke.js).
 - **Congestion is handled the way OBS handles it.** If the upload falls behind, reading from ffmpeg pauses. OBS then
   sees a congested connection and drops frames properly. OBS's dynamic bitrate stays off, as OBS's developers advise
   for streams that drop to 0 kbps: it changes the encoder's bitrate mid-stream, which can stop a hardware encoder for
@@ -58,7 +71,8 @@ Studio (web page in the app)  --whosliveDesktop.engine-->  app main process (src
 | `stream.start({ url, kbps, audioKbps?, prefer?, width?, height? })` | `url` is the relay URL with a fresh token, minted as today. `prefer` is an encoder id. |
 | `stream.reconnect(url)` | After `closed`: a fresh token, the same as the browser path's reconnect. |
 | `stream.stop()` | Ends cleanly: the relay ends every platform, then `closed` with code 1000 arrives. |
-| `onEvent(fn)` | Events: `open`, `relay` (the relay's messages, unchanged), `closed` `{code, reason, wasOpen}`, `format`, `output`, `stats` (1/s), `levels` (20/s, dB per source), `encoder-failed`, `source-error`, `crashed`. |
+| `restart()` | A fresh engine (OBS and its host), as restarting the app would give. Send the scene, sound and preview again afterwards, as after `crashed`. Only when `capabilities.restart`. |
+| `onEvent(fn)` | Events: `open`, `relay` (the relay's messages, unchanged), `closed` `{code, reason, wasOpen, why}`, `format`, `output`, `stats` (1/s), `levels` (20/s, dB per source), `encoder-failed`, `source-error`, `crashed`. |
 
 ### Scene
 
@@ -204,6 +218,7 @@ engine.capabilities = {
   record: true,          // Record: OBS records the main picture (see below)
   clips: false,          // Clip: off for now (see below)
   outputWindow: true,    // the vertical picture in its own window, for TikTok LIVE Studio (see below)
+  restart: true,         // restart(): a fresh engine without restarting the app (see below)
 }
 ```
 
@@ -274,4 +289,28 @@ For TikTok LIVE Studio (and anything else that captures a window): `engine.outpu
 - `open()` again brings the window forward. `close()` closes it. `isOpen()` resolves `{ open }` (after a Studio reload, say). The `output-window` event `{ open }` says when it opens and closes, including when the streamer closes it. Closing Studio's window closes it too.
 - The page never gets the window's handle: the app tells the engine where to draw (`outputWindow` is refused from Studio's `engine:call`). After an engine crash, the open window gets its picture back once Studio starts the engine and sends the vertical scene again.
 - A minimized window keeps the picture but draws nothing until it's restored, so a capture of it is black meanwhile: the window can sit behind others, but shouldn't be minimized.
+
+### Why a stream stopped, and getting it back (`restart`)
+
+Every `closed` event carries `why`, a fixed tag with no paths or keys, so Studio can record why a stream stopped:
+
+| `why` | What closed the link |
+|---|---|
+| `obs:<code>` | OBS stopped the stream output itself, with OBS's code (`-2` couldn't connect, `-4` general error, `-5` disconnected, `-8` encoder error, `-65` outdated driver). |
+| `output:start` | OBS refused to start the stream output. |
+| `bridge:spawn` | The local ffmpeg bridge couldn't start (missing, or stopped by antivirus). |
+| `bridge:exit:<code>` | The local ffmpeg bridge stopped, with its exit code. |
+| `relay:<code>` | The relay closed the link, with its close code. |
+| `relay:not-open` | The relay never opened while media waited. |
+| `ended`, `reconnect` | Studio ended the stream, or asked for a reconnect. |
+
+Every stop Studio didn't ask for also goes to `app-events.log` (`engine-error`, stage `output`) with OBS's code and how many frames went out.
+
+**Encoders that fail are not tried again this session.** OBS's `-8` (encode error) and `-65` (outdated driver) always count; `-4` counts when the output stopped before a single frame went out (the encoder never started). The next start or reconnect uses the next encoder, x264 last. The app remembers these across an engine restart, so a fresh engine skips them too.
+
+**A frozen engine is ended, not left holding a dead stream.** The engine sends `stats` every second. While live, 20 seconds with nothing from it (60 while OBS's browser source loads) means OBS froze inside a call: the app ends the engine, ends this install's own left-over `obs64.exe` (never another OBS), and Studio gets `crashed`. The next call starts a fresh engine.
+
+**`restart()`** gives Studio the same fresh engine on demand: the engine shuts down (ended after 5 seconds if it doesn't), left-over OBS processes are ended, and a new one starts and answers like `start()`. Studio then sends the scene, sound and vertical scene again, and starts the stream with a fresh token. A stream with a hold keeps its platforms while this happens.
+
+**A fresh engine gets Studio's preview back by itself.** The app keeps Studio's last `preview()` placement for each picture and sends it to any new engine (after a crash, the watchdog or `restart()`) as soon as it has started, since Studio only sends it again when its tile moves.
 

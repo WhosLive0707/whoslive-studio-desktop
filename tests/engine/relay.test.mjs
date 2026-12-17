@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { bridgeArgs, pressure, relayUrl, relayUrlOk, RelayLink } from "../../src/engine/relay.js";
+import { bridgeArgs, ffmpegUnusable, pressure, relayUrl, relayUrlOk, RelayLink } from "../../src/engine/relay.js";
 
 test("ffmpeg listens on this PC only and copies the stream into live Matroska", () => {
   const a = bridgeArgs(51234, "abc");
@@ -89,13 +89,57 @@ test("a link: the local listener first, then the relay; messages pass through, b
   assert.equal(c.wasOpen, true);
 });
 
-test("ffmpeg dying closes the link so Studio reconnects", async () => {
+test("ffmpeg dying closes the link so Studio reconnects, and says it was the bridge and how it stopped", async () => {
   const link = new RelayLink({ ffmpeg: "ffmpeg.exe", url: "ws://127.0.0.1:9/ingest?t=tok", kbps: 6000, WebSocketImpl: FakeWS, spawnImpl: fakeSpawn });
   const closed = new Promise((r) => link.on("closed", r));
   await link.start();
   fakeSpawn.last.emit("exit", 1);
   const c = await closed;
   assert.equal(c.code, 4500);
+  assert.equal(c.why, "bridge:exit:1");
+});
+
+test("ffmpeg that can't start (missing, or stopped by antivirus) is tagged so", async () => {
+  const failingSpawn = () => {
+    const p = fakeSpawn();
+    setTimeout(() => p.emit("error", new Error("spawn EPERM C:\\Users\\Private\\ffmpeg.exe")), 1);
+    return p;
+  };
+  const link = new RelayLink({ ffmpeg: "ffmpeg.exe", url: "ws://127.0.0.1:9/ingest?t=tok", kbps: 6000, WebSocketImpl: FakeWS, spawnImpl: failingSpawn });
+  const closed = new Promise((r) => link.on("closed", r));
+  const starting = link.prepare();
+  const c = await closed;
+  assert.equal(c.code, 4500);
+  assert.equal(c.why, "bridge:spawn");
+  assert.doesNotMatch(c.why, /Users|Private/);
+  // Both tries failed to start it (relay.js tries ffmpeg twice).
+  await assert.rejects(starting, /Local stream bridge couldn't start/);
+});
+
+test("the relay closing the link is tagged with its code; what ffmpeg put out is counted", async () => {
+  FakeWS.reset();
+  const link = new RelayLink({ ffmpeg: "ffmpeg.exe", url: "ws://127.0.0.1:9/ingest?t=tok", kbps: 6000, WebSocketImpl: FakeWS, spawnImpl: fakeSpawn });
+  const closed = new Promise((r) => link.on("closed", r));
+  const opened = new Promise((r) => link.on("open", r));
+  await link.start();
+  await opened;
+  assert.equal(link.received, 0);
+  fakeSpawn.last.stdout.write(Buffer.alloc(100, 1));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(link.received, 100);
+  FakeWS.last.close(4401, "bad token");
+  const c = await closed;
+  assert.equal(c.code, 4401);
+  assert.equal(c.why, "relay:4401");
+});
+
+test("the engine's own reason for closing a link reaches Studio as given", async () => {
+  const link = new RelayLink({ ffmpeg: "ffmpeg.exe", url: "ws://127.0.0.1:9/ingest?t=tok", kbps: 6000, WebSocketImpl: FakeWS, spawnImpl: fakeSpawn });
+  const closed = new Promise((r) => link.on("closed", r));
+  await link.start();
+  link.shut(4500, "Engine output stopped", "obs:-4");
+  const c = await closed;
+  assert.deepEqual([c.code, c.reason, c.why], [4500, "Engine output stopped", "obs:-4"]);
 });
 
 test("not a relay address: refused before anything starts", async () => {
@@ -159,4 +203,85 @@ test("a link counts what ffmpeg hands over, from the first byte", async () => {
   await new Promise((r) => setTimeout(r, 5));
   assert.equal(link.received, 100);
   link.shut(1000, "done");
+});
+
+test("ffmpeg.exe counts as unusable only when it couldn't start, stopped before OBS sent it anything, or OBS couldn't reach it", () => {
+  const link = (bridge, closedWhy, received) => ({ bridge, closedWhy, received });
+  assert.equal(ffmpegUnusable(link("ffmpeg", "bridge:spawn", 0)), true);
+  assert.equal(ffmpegUnusable(link("ffmpeg", "bridge:exit:1", 0)), true);
+  assert.equal(ffmpegUnusable(link("ffmpeg", "bridge:exit:none", 0)), true);
+  // It had already put the stream out: a stop later (OBS ended, a kill mid-stream) says nothing about running it.
+  assert.equal(ffmpegUnusable(link("ffmpeg", "bridge:exit:0", 4096)), false);
+  // It ran, but OBS couldn't reach it on this PC (security software blocking its port): OBS's "couldn't connect".
+  assert.equal(ffmpegUnusable(link("ffmpeg", "obs:-2", 0)), true);
+  assert.equal(ffmpegUnusable(link("ffmpeg", "obs:-2", 4096)), false);
+  assert.equal(ffmpegUnusable(link("js", "obs:-2", 0)), false);
+  // Not the bridge's doing, or already the built-in bridge.
+  assert.equal(ffmpegUnusable(link("ffmpeg", "obs:-4", 0)), false);
+  assert.equal(ffmpegUnusable(link("ffmpeg", "relay:4401", 0)), false);
+  assert.equal(ffmpegUnusable(link("js", "bridge:js", 0)), false);
+  assert.equal(ffmpegUnusable(null), false);
+});
+
+class FakeBridge {
+  static last = null;
+  constructor({ key }) {
+    this.key = key;
+    this.handlers = {};
+    this.paused = false;
+    this.closed = false;
+    FakeBridge.last = this;
+  }
+  on(name, fn) {
+    this.handlers[name] = fn;
+    return this;
+  }
+  emit(name, ...args) {
+    this.handlers[name]?.(...args);
+  }
+  listen() {
+    return Promise.resolve(51999);
+  }
+  pause() {
+    this.paused = true;
+  }
+  resume() {
+    this.paused = false;
+  }
+  close() {
+    this.closed = true;
+  }
+}
+
+test("the built-in bridge: no ffmpeg.exe started; its Matroska goes up the same link, and it closes with the link", async () => {
+  FakeWS.reset();
+  let spawned = 0;
+  const link = new RelayLink({ ffmpeg: "ffmpeg.exe", url: "ws://127.0.0.1:9/ingest?t=tok", kbps: 6000, bridge: "js", WebSocketImpl: FakeWS, spawnImpl: (...a) => (spawned++, fakeSpawn(...a)), BridgeImpl: FakeBridge });
+  const opened = new Promise((r) => link.on("open", r));
+  const closed = new Promise((r) => link.on("closed", r));
+  await link.prepare();
+  assert.equal(spawned, 0);
+  assert.deepEqual(link.rtmp, { server: "rtmp://127.0.0.1:51999/live", key: link.key });
+  assert.equal(FakeBridge.last.key, link.key);
+  link.connect();
+  await opened;
+  FakeBridge.last.emit("data", Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(link.received, 4);
+  assert.equal(FakeWS.last.sent.length, 1);
+  // OBS's connection to it ended: the link closes so Studio reconnects, tagged as the built-in bridge.
+  FakeBridge.last.emit("close");
+  const c = await closed;
+  assert.deepEqual([c.code, c.why], [4500, "bridge:js"]);
+  assert.equal(FakeBridge.last.closed, true);
+  assert.equal(ffmpegUnusable(link), false);
+});
+
+test("a stream that broke in the built-in bridge closes the link with the same tag", async () => {
+  const link = new RelayLink({ ffmpeg: "ffmpeg.exe", url: "ws://127.0.0.1:9/ingest?t=tok", kbps: 6000, bridge: "js", WebSocketImpl: FakeWS, spawnImpl: fakeSpawn, BridgeImpl: FakeBridge });
+  const closed = new Promise((r) => link.on("closed", r));
+  await link.start();
+  FakeBridge.last.emit("error", new Error("RTMP publish with the wrong key"));
+  const c = await closed;
+  assert.deepEqual([c.code, c.reason, c.why], [4500, "Local stream bridge stopped", "bridge:js"]);
 });

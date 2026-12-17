@@ -89,10 +89,15 @@ if (hello?.trusted) {
             // Clip is off (engine/host.js CLIPS_ON): its replay buffer could freeze the engine when the stream's link dropped.
             clips: false,
             outputWindow: true,
+            // restart(): a fresh engine without restarting the app (docs/native-engine.md, "Restart").
+            restart: true,
           },
           /** preview(rect, show, "vertical") shows the vertical picture's own canvas in Studio's 9:16 tile. */
           verticalPreview: true,
           start: () => engineCall("init"),
+          /** A fresh engine (OBS and its host), as restarting the app would give. Studio sends its scene, sound and
+           *  preview again afterwards, as after "crashed". */
+          restart: () => engineCall("restart"),
           devices: () => engineCall("devices"),
           setScene: (scene) => engineCall("setScene", scene),
           /** The vertical picture's scene on the engine's second canvas (null takes it away). */

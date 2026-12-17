@@ -9,7 +9,8 @@
 // window for TikTok LIVE Studio: OBS draws the vertical picture into it, it's listed for window capture, and it keeps
 // the picture while open. Record and
 // Clip: a recording across a stream and a clip of it, each checked with ffprobe as an H.264 + AAC MP4 showing the
-// scene, then deleted.
+// scene, then deleted. The built-in bridge (used when ffmpeg.exe can't run): a stream with OBS publishing to the app
+// itself, checked the same way.
 // Exit code 0 is a pass. Never points at a real relay or platform.
 import { app, BrowserWindow, desktopCapturer } from "electron";
 import { execFileSync } from "node:child_process";
@@ -453,6 +454,60 @@ app.whenReady().then(async () => {
       const errs = engineErrors.slice(before).filter((x) => /^(recording|clips):/.test(x));
       if (errs.length) return fail(`Record and Clip: ${errs.join(" | ")}`);
       step(CLIPS_ON ? "Record and Clip on the real engine: an MP4 recording and an MP4 clip, both H.264 + AAC" : "Record on the real engine: an MP4 recording, H.264 + AAC (Clip is off)");
+    }
+
+    // The built-in bridge (rtmpBridge.js), what the app uses when ffmpeg.exe can't run on a PC (antivirus that blocks or
+    // removes it): OBS's own RTMP output publishes to the app instead of to ffmpeg.exe, and the relay must get the same
+    // 1080p H.264 + AAC in Matroska, decodable from start to end. Last, so every check above ran on ffmpeg.exe.
+    {
+      const before = engineErrors.length;
+      client.bridge = "js"; // as after the engine reported ffmpeg.exe unusable
+      client.initDone = null;
+      await client.call("init", {});
+      const got2 = { bytes: 0, chunks: [], ended: false, url: "" };
+      const bss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+      await new Promise((r) => bss.on("listening", r));
+      bss.on("connection", (ws, req) => {
+        got2.url = req.url;
+        ws.send(JSON.stringify({ type: "ready", sid: "smoke-b", dests: ["Local"], dry: false }));
+        ws.on("message", (d, bin) => {
+          if (!bin) {
+            if (JSON.parse(String(d)).type === "end") got2.ended = true;
+            return;
+          }
+          got2.bytes += d.length;
+          got2.chunks.push(Buffer.from(d));
+        });
+      });
+      const opensBefore = events.filter((e) => e.event === "open").length;
+      const closedBefore = events.filter((e) => e.event === "closed").length;
+      const startB = await client.call("startStream", { url: `ws://127.0.0.1:${bss.address().port}/ingest?t=smoke-b`, kbps: 3000, prefer: "obs_x264" });
+      step(`built-in bridge: streaming with ${startB.encoder.label}`);
+      await new Promise((r) => setTimeout(r, 8000));
+      await client.call("stopStream");
+      for (let i = 0; i < 50 && events.filter((e) => e.event === "closed").length === closedBefore; i++) await new Promise((r) => setTimeout(r, 100));
+      bss.close();
+      const openB = events.filter((e) => e.event === "open").slice(opensBefore)[0];
+      if (openB?.data?.bridge !== "js") return fail(`the built-in bridge wasn't used (${JSON.stringify(openB?.data ?? null)})`);
+      if (!got2.ended) return fail("built-in bridge: relay never got the end message");
+      if (got2.bytes < 500_000) return fail(`built-in bridge: relay got only ${got2.bytes} bytes`);
+      const fileB = path.join(app.getPath("temp"), "whoslive-smoke-bridge.mkv");
+      writeFileSync(fileB, Buffer.concat(got2.chunks));
+      const probeB = JSON.parse(execFileSync(path.join(engineDir(), "ffprobe.exe"), ["-v", "error", "-show_streams", "-show_format", "-of", "json", fileB]).toString());
+      const bv = probeB.streams.find((x) => x.codec_type === "video");
+      const ba = probeB.streams.find((x) => x.codec_type === "audio");
+      step(`built-in bridge probe: video ${bv?.codec_name} ${bv?.width}x${bv?.height}, audio ${ba?.codec_name} ${ba?.sample_rate} Hz`);
+      if (bv?.codec_name !== "h264" || bv.width !== 1920 || bv.height !== 1080) return fail("built-in bridge: video isn't 1080p H.264");
+      if (ba?.codec_name !== "aac") return fail("built-in bridge: audio isn't AAC");
+      // Every frame decodes (ffmpeg exits non-zero, and execFileSync throws, on a broken stream).
+      execFileSync(path.join(engineDir(), "ffmpeg.exe"), ["-v", "error", "-xerror", "-i", fileB, "-f", "null", "-"]);
+      const bpx = execFileSync(path.join(engineDir(), "ffmpeg.exe"), ["-v", "error", "-sseof", "-1.5", "-i", fileB, "-frames:v", "1", "-vf", "scale=192:108", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+      const bat = (x, y) => [...bpx.subarray((y * 192 + x) * 3, (y * 192 + x) * 3 + 3)];
+      if (!near(bat(144, 27), [0x18, 0xc2, 0xb4])) return fail(`built-in bridge: the picture isn't the scene (${bat(144, 27)})`);
+      rmSync(fileB, { force: true });
+      const errs = engineErrors.slice(before).filter((x) => /^relay:/.test(x));
+      if (errs.length) return fail(`built-in bridge: ${errs.join(" | ")}`);
+      step("built-in bridge on the real engine: OBS published to the app, the relay got 1080p H.264 + AAC that decodes end to end");
     }
 
     vss.close();
