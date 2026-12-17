@@ -8,6 +8,8 @@
 import path from "node:path";
 
 /** A clip is the last 30 seconds of the stream. OBS keeps them in memory while live (about 25 MB at 6,000 kbps). */
+/** Clip is off (host.js says why); the smoke test reads this too. */
+export const CLIPS_ON = false;
 export const CLIP_SECONDS = 30;
 
 /** MP4: what every editor and platform takes. */

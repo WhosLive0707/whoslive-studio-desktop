@@ -19,6 +19,7 @@ import path from "node:path";
 import { WebSocketServer } from "ws";
 import { EngineClient, engineAvailable, engineDir, recordingsDir } from "../src/engine/client.js";
 import { OverlayFeed } from "../src/engine/overlayFeed.js";
+import { CLIPS_ON } from "../src/engine/recording.js";
 import { OUTPUT_TITLE } from "../src/outputPlace.js";
 import { OutputWindow } from "../src/outputWindow.js";
 
@@ -416,20 +417,24 @@ app.whenReady().then(async () => {
       rss.on("connection", (ws) => ws.send(JSON.stringify({ type: "ready", sid: "smoke-r", dests: ["Local"], dry: false })));
       const closedBefore = events.filter((e) => e.event === "closed").length;
       await client.call("startStream", { url: `ws://127.0.0.1:${rss.address().port}/ingest?t=smoke-r`, kbps: 3000, prefer: "obs_x264" });
-      for (let i = 0; i < 100 && !clipsSaid(true); i++) await new Promise((r) => setTimeout(r, 100));
-      if (!clipsSaid(true)) return fail("Clip never got ready while live");
+      // Clip is off (recording.js CLIPS_ON): then it must stay silent, and only the recording is checked.
+      if (CLIPS_ON) {
+        for (let i = 0; i < 100 && !clipsSaid(true); i++) await new Promise((r) => setTimeout(r, 100));
+        if (!clipsSaid(true)) return fail("Clip never got ready while live");
+      }
       await new Promise((r) => setTimeout(r, 6000));
-      const clip = await client.call("saveClip");
-      step(`clip: ${JSON.stringify(clip)}`);
+      const clip = CLIPS_ON ? await client.call("saveClip") : null;
+      if (clip) step(`clip: ${JSON.stringify(clip)}`);
       await client.call("stopStream");
       for (let i = 0; i < 50 && events.filter((e) => e.event === "closed").length === closedBefore; i++) await new Promise((r) => setTimeout(r, 100));
-      if (!clipsSaid(false)) return fail("Clip didn't stop with the stream");
+      if (CLIPS_ON && !clipsSaid(false)) return fail("Clip didn't stop with the stream");
+      if (!CLIPS_ON && clipsSaid(true)) return fail("Clip got ready while it is off");
       await new Promise((r) => setTimeout(r, 2000)); // the recording outlives the stream
       const done = await client.call("stopRecording");
       step(`recording: ${JSON.stringify(done)}`);
       rss.close();
       const folder = recordingsDir();
-      for (const [what, f, min] of [["clip", clip.file, 3], ["recording", done.file, 8]]) {
+      for (const [what, f, min] of [...(clip ? [["clip", clip.file, 3]] : []), ["recording", done.file, 8]]) {
         if (!f || path.dirname(f) !== folder || !existsSync(f)) return fail(`${what} file ${f} isn't in ${folder}`);
         const p = JSON.parse(execFileSync(path.join(engineDir(), "ffprobe.exe"), ["-v", "error", "-show_streams", "-show_format", "-of", "json", f]).toString());
         const pv = p.streams.find((s) => s.codec_type === "video");
@@ -447,7 +452,7 @@ app.whenReady().then(async () => {
       }
       const errs = engineErrors.slice(before).filter((x) => /^(recording|clips):/.test(x));
       if (errs.length) return fail(`Record and Clip: ${errs.join(" | ")}`);
-      step("Record and Clip on the real engine: an MP4 recording and an MP4 clip, both H.264 + AAC");
+      step(CLIPS_ON ? "Record and Clip on the real engine: an MP4 recording and an MP4 clip, both H.264 + AAC" : "Record on the real engine: an MP4 recording, H.264 + AAC (Clip is off)");
     }
 
     vss.close();

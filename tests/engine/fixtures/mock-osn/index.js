@@ -149,8 +149,11 @@ class Scene {
 class Streaming {
   constructor() {
     this.droppedFrames = 0;
-    this.totalFrames = 600;
     this.kbitsPerSec = 6000;
+  }
+  // MOCK_SILENT_ENCODER=<id>: that encoder opens but OBS sends no frame (a GPU encoder that produces nothing).
+  get totalFrames() {
+    return process.env.MOCK_SILENT_ENCODER === this.videoEncoder?.id ? 0 : 600;
   }
   start() {
     this.started = true;
@@ -397,7 +400,9 @@ module.exports = {
     types: () => ["obs_x264", "obs_nvenc_h264_tex"],
     create: (id, name, settings) => {
       log.push(["encoder", id, name]);
-      return { id, name, settings, lastError: "", release() { log.push(["encoder-release", name]); } };
+      // MOCK_ENCODER_OPEN_FAIL=<id>: that encoder won't open (a GPU encoder that's busy or refused by its driver).
+      const lastError = process.env.MOCK_ENCODER_OPEN_FAIL === id ? "Failed to open NVENC codec: Resource temporarily unavailable" : "";
+      return { id, name, settings, lastError, release() { log.push(["encoder-release", name]); } };
     },
   },
   AudioTrackFactory: {

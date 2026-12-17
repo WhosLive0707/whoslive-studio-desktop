@@ -1,4 +1,21 @@
 #!/usr/bin/env node
 // Stand-in for ffmpeg: writes a Matroska-looking header, then a chunk every 50 ms, until stopped.
-process.stdout.write(Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0]));
-setInterval(() => process.stdout.write(Buffer.alloc(4096, 7)), 50);
+// MOCK_FFMPEG_FAIL_ONCE=<file>: the first one (no such file yet) dies at once, like a blocked or crashing ffmpeg.
+// MOCK_FFMPEG_SILENT=1, or MOCK_FFMPEG_SILENT_ONCE=<file> for the first one only: it runs but never puts out a byte,
+// like OBS opening a GPU encoder that produces nothing.
+const fs = require("node:fs");
+const first = (file) => {
+  if (!file || fs.existsSync(file)) return false;
+  fs.writeFileSync(file, "");
+  return true;
+};
+if (first(process.env.MOCK_FFMPEG_FAIL_ONCE)) {
+  process.stderr.write("bind failed\n");
+  process.exit(1);
+}
+if (process.env.MOCK_FFMPEG_SILENT || first(process.env.MOCK_FFMPEG_SILENT_ONCE)) {
+  setInterval(() => undefined, 1000);
+} else {
+  process.stdout.write(Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0]));
+  setInterval(() => process.stdout.write(Buffer.alloc(4096, 7)), 50);
+}
