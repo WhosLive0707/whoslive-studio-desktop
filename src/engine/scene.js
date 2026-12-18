@@ -26,6 +26,19 @@ export function cleanCanvas(c) {
   return { width: ok.width, height: ok.height, fps };
 }
 
+/**
+ * A selected layer Studio draws itself (text, chat, alerts and widgets on an overlay page): its frame in canvas
+ * pixels, so OBS's preview draws its selection box there as it does around a layer of its own. Null when unusable.
+ */
+export function cleanFrame(f) {
+  if (!f || typeof f !== "object") return null;
+  const x = Number(f.x), y = Number(f.y), w = Number(f.w), h = Number(f.h);
+  if (![x, y, w, h].every(Number.isFinite) || !(w > 0) || !(h > 0)) return null;
+  const far = 100_000;
+  if (Math.abs(x) > far || Math.abs(y) > far || w > far || h > far) return null;
+  return { x: Math.round(x), y: Math.round(y), w: Math.max(1, Math.round(w)), h: Math.max(1, Math.round(h)) };
+}
+
 /** Studio's scene, checked and turned into OBS inputs and layers (bottom to top). */
 export function planScene(scene) {
   const canvas = cleanCanvas(scene?.canvas);
@@ -45,7 +58,9 @@ export function planScene(scene) {
     seen.add(layer.id);
     layers.push(layer);
   }
-  return { canvas, inputs, layers };
+  // Studio's selected layer when it's one Studio draws itself (no layer here is selected then).
+  const selection = layers.some((l) => l.selected) ? null : cleanFrame(scene?.selection);
+  return { canvas, inputs, layers, selection };
 }
 
 /**
