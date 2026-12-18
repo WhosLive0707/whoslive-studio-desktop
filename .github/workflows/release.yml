@@ -65,6 +65,34 @@ jobs:
           path: sources
           key: engine-sources-${{ hashFiles('LICENSES/components.json', 'scripts/engine-sources.mjs') }}
 
+      # OBS's engine changes only when fetch-osn.mjs pins another one, so its ~55 files are signed once per engine and the
+      # signed copies reused (scripts/presign-engine.mjs); electron-builder then signs only the app's own files.
+      - uses: actions/cache@v4
+        with:
+          path: .engine-signed
+          key: engine-signed-${{ hashFiles('scripts/fetch-osn.mjs', 'scripts/presign-engine.mjs', 'scripts/unsigned-binaries.cjs', 'scripts/azure-signing.cjs') }}
+
+      - name: Sign OBS's engine (once per engine version)
+        run: node scripts/presign-engine.mjs
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+
+      # Signed or reused, each of those files must carry a valid signature that is ours before it is packaged.
+      - name: The presigned engine files are signed as ours
+        shell: pwsh
+        run: |
+          $files = Get-Content vendor/presigned.json -Raw | ConvertFrom-Json
+          $bad = @()
+          foreach ($f in $files) {
+            $s = Get-AuthenticodeSignature (Join-Path vendor/obs-studio-node $f)
+            if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'WhosLive') { "$($s.Status) $($s.SignerCertificate.Subject) $f"; $bad += $f }
+          }
+          "presigned engine files signed as ours: $($files.Count - $bad.Count) of $($files.Count)"
+          if ($files.Count -lt 40) { $bad += "only $($files.Count) presigned files" }
+          if ($bad.Count) { throw "not signed as ours: $($bad -join ', ')" }
+
       - name: Build and sign the installer
         run: npm run dist
         env:

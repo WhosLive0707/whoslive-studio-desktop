@@ -38,18 +38,43 @@ function hasSignature(file) {
   return signature(file) === "signed";
 }
 
-/** Paths (relative to root, forward slashes) of the programs and libraries under root that carry no signature. */
-function unsignedBinaries(root) {
+/** Paths (relative to root, forward slashes) of the programs and libraries under root, optionally only those whose
+ *  signature state matches. */
+function binaries(root, state) {
   const out = [];
   const walk = (dir) => {
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, e.name);
       if (e.isDirectory()) walk(full);
-      else if (e.isFile() && BINARY.test(e.name) && signature(full) === "unsigned") out.push(path.relative(root, full).split(path.sep).join("/"));
+      else if (e.isFile() && BINARY.test(e.name) && (state ? signature(full) === state : signature(full) !== null)) {
+        out.push(path.relative(root, full).split(path.sep).join("/"));
+      }
     }
   };
   if (fs.existsSync(root)) walk(root);
   return out.sort();
+}
+
+/** Paths (relative to root, forward slashes) of the programs and libraries under root that carry no signature. */
+function unsignedBinaries(root) {
+  return binaries(root, "unsigned");
+}
+
+/** OBS's game-capture helpers keep OBS's own signature (electron-builder.config.cjs explains why). */
+const OBS_SIGNED_HELPERS = ["inject-helper32.exe", "inject-helper64.exe", "get-graphics-offsets32.exe", "get-graphics-offsets64.exe"];
+
+/** The engine files a build signs as ours: its unsigned libraries, and every program but OBS's game-capture helpers. */
+function engineFilesToSign(root) {
+  const libraries = unsignedBinaries(root).filter((f) => !/\.exe$/i.test(f));
+  const programs = binaries(root).filter((f) => /\.exe$/i.test(f) && !OBS_SIGNED_HELPERS.includes(path.posix.basename(f)));
+  return [...new Set([...libraries, ...programs])].sort();
+}
+
+/** The engine files scripts/presign-engine.mjs already signed (listed in `list`), that still carry a signature. */
+function presignedEngineFiles(root, list) {
+  if (!fs.existsSync(list)) return [];
+  const files = JSON.parse(fs.readFileSync(list, "utf8"));
+  return files.filter((f) => fs.existsSync(path.join(root, f)) && hasSignature(path.join(root, f)));
 }
 
 /**
@@ -69,4 +94,12 @@ function electronSigningEntries(root, platform = process.platform) {
   return unsignedBinaries(root).filter((f) => !f.includes("/") && /\.dll$/i.test(f));
 }
 
-module.exports = { hasSignature, unsignedBinaries, signEntries, electronSigningEntries };
+module.exports = {
+  OBS_SIGNED_HELPERS,
+  hasSignature,
+  unsignedBinaries,
+  engineFilesToSign,
+  presignedEngineFiles,
+  signEntries,
+  electronSigningEntries,
+};
