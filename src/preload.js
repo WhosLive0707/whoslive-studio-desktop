@@ -16,6 +16,10 @@ if (hello?.trusted) {
   const engineCall = (type, args) => ipcRenderer.invoke("engine:call", type, args);
   ipcRenderer.on("desktop:menu", (_e, action) => menuFn?.(action));
   const signInFns = new Set();
+  const facebookFns = new Set();
+  ipcRenderer.on("facebook:event", (_e, name, data) => {
+    for (const f of facebookFns) f(name, data);
+  });
   ipcRenderer.on("desktop:signin-return", (_e, r) => {
     for (const f of signInFns) f({ handoffId: r?.handoffId, grant: r?.grant });
   });
@@ -149,6 +153,28 @@ if (hello?.trusted) {
             if (typeof fn !== "function") return () => void 0;
             engineFns.add(fn);
             return () => void engineFns.delete(fn);
+          }
+        }
+      : null,
+    /** Facebook viewer names (README.md, "Facebook viewer names"): the app's own Facebook sign-in, and its reading of a
+     *  live's Facebook page for who wrote each comment, which Facebook's connection leaves out on a personal profile.
+     *  status(), signIn() and signOut() resolve { signedIn }; signIn() opens Facebook's sign-in in a window of the app
+     *  and resolves once that's done or the window is closed. watch(url) reads the live at that facebook.com video
+     *  address until stop() (or this page reloads or closes). onEvent(fn) gets ("comments", { items: [{ id, video, name,
+     *  text }] }) for new comments (id: Facebook's comment id, the part after "_" in its connection's ids; "" when the
+     *  page gave none) and ("state", { state, articles?, code? }) with state "loading", "reading" (every 5 s, with how
+     *  many comments the page has), "signed-out", "failed" or "stopped". */
+    facebook: hello.facebook
+      ? {
+          status: () => ipcRenderer.invoke("facebook:status"),
+          signIn: () => ipcRenderer.invoke("facebook:signIn"),
+          signOut: () => ipcRenderer.invoke("facebook:signOut"),
+          watch: (url) => ipcRenderer.invoke("facebook:watch", String(url ?? "")),
+          stop: () => ipcRenderer.invoke("facebook:stop"),
+          onEvent: (fn) => {
+            if (typeof fn !== "function") return () => void 0;
+            facebookFns.add(fn);
+            return () => void facebookFns.delete(fn);
           }
         }
       : null,
