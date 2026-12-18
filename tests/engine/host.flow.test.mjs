@@ -1185,6 +1185,75 @@ test("the selected layer gets OBS's selection box on its frame, game capture wit
   assert.ok(!d.main.some((x) => x.source === "selection-box"));
 });
 
+test("a layer Studio draws itself (text, chat, a widget) gets OBS's selection box on the frame Studio sends, in both previews", { skip }, async (t) => {
+  const h = startHost();
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  const box = (name) => h.osnLog().filter((e) => e[0] === "transform" && e[1] === name).at(-1)?.[2];
+  const sel = (name) => h.osnLog().filter((e) => e[0] === "selected" && e[1] === name);
+
+  // A widget on Studio's overlay page is picked: it has no layer in the scene, only its frame.
+  await h.call("setScene", { ...scene(), selection: { x: 1200.4, y: 80, w: 520, h: 120.6 } });
+  assert.deepEqual(box("wl-selection-box").position, { x: 1200, y: 80 });
+  assert.deepEqual(box("wl-selection-box").bounds, { x: 520, y: 121 });
+  assert.equal(box("wl-selection-box").visible, false, "never in the picture");
+  assert.deepEqual(sel("wl-selection-box"), [["selected", "wl-selection-box", true]]);
+  assert.deepEqual((await h.call("describe", {})).selection, { on: true, frame: { x: 1200, y: 80, w: 520, h: 121 } });
+  // Only the stand-in is selected, never one of the picture's own items.
+  assert.deepEqual(h.osnLog().filter((e) => e[0] === "selected" && e[2] === true).map((e) => e[1]), ["wl-selection-box"]);
+
+  // A layer of the scene is picked too: its own frame wins.
+  const picked = scene();
+  picked.layers = picked.layers.map((l) => (l.id === "L-cam" ? { ...l, selected: true } : l));
+  await h.call("setScene", { ...picked, selection: { x: 10, y: 10, w: 10, h: 10 } });
+  assert.deepEqual(box("wl-selection-box").position, { x: 1500, y: 700 });
+  // A frame that can't be drawn is no selection: the box goes away.
+  await h.call("setScene", { ...scene(), selection: { x: 0, y: 0, w: 0, h: 50 } });
+  assert.deepEqual(sel("wl-selection-box").at(-1), ["selected", "wl-selection-box", false]);
+  await h.call("setScene", { ...scene(), selection: { x: "a", y: 0, w: 10, h: 10 } });
+  assert.equal((await h.call("describe", {})).selection.on, false);
+
+  // The vertical picture: the same, on its own canvas.
+  const NAME = "wl-vertical-selection-box";
+  await h.call("setVerticalScene", {
+    canvas: { width: 1080, height: 1920, fps: 30 },
+    sources: [{ id: "wl-program", kind: "program" }],
+    layers: [{ id: "V-main", source: "wl-program", x: 0, y: 656, w: 1080, h: 608, fit: "contain" }],
+    selection: { x: 90, y: 140, w: 900, h: 300 },
+  });
+  assert.deepEqual(box(NAME).position, { x: 90, y: 140 });
+  assert.deepEqual(box(NAME).bounds, { x: 900, y: 300 });
+  assert.deepEqual(sel(NAME), [["selected", NAME, true]]);
+  assert.deepEqual((await h.call("describe", {})).vselection, { on: true, frame: { x: 90, y: 140, w: 900, h: 300 } });
+});
+
+test("a preview whose rect is the picture itself: OBS draws the picture right there, with room for its box just outside", { skip }, async (t) => {
+  const h = startHost();
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  await h.call("setScene", scene());
+  const placed = (name) => {
+    const log = h.osnLog();
+    return [log.filter((e) => e[0] === "move" && e[1] === name).at(-1), log.filter((e) => e[0] === "resize" && e[1] === name).at(-1)];
+  };
+  // Older Studio: the window is the rect, and OBS fits the picture inside it.
+  await h.call("preview", { show: true, hwnd: new Uint8Array(8), rect: { x: 100, y: 50, width: 800, height: 450 } });
+  assert.deepEqual(placed("wl-preview"), [["move", "wl-preview", 100, 50], ["resize", "wl-preview", 800, 450]]);
+  // picture: the window grows by OBS's room around the picture: 2 at the sides, 1 above and below for 16:9.
+  await h.call("preview", { show: true, picture: true, hwnd: new Uint8Array(8), rect: { x: 100, y: 50, width: 800, height: 450 } });
+  assert.deepEqual(placed("wl-preview"), [["move", "wl-preview", 98, 49], ["resize", "wl-preview", 804, 452]]);
+  // The vertical picture: 2 at the sides, 3 above and below.
+  await h.call("preview", { show: true, picture: true, canvas: "vertical", hwnd: new Uint8Array(8), rect: { x: 1000, y: 20, width: 270, height: 480 } });
+  await h.call("setVerticalScene", {
+    canvas: { width: 1080, height: 1920, fps: 30 },
+    sources: [{ id: "wl-program", kind: "program" }],
+    layers: [{ id: "V-main", source: "wl-program", x: 0, y: 656, w: 1080, h: 608, fit: "contain" }],
+  });
+  assert.deepEqual(placed("wl-preview-vertical"), [["move", "wl-preview-vertical", 998, 17], ["resize", "wl-preview-vertical", 274, 486]]);
+});
+
 test("the vertical picture's selected layer gets OBS's selection box in the vertical preview, never in the main one, the picture or the TikTok window", { skip }, async (t) => {
   const h = startHost();
   t.after(() => h.child.kill());

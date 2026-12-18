@@ -89,3 +89,13 @@ test("unknown canvases fall back to 1080p60", () => {
   assert.deepEqual(planScene({ canvas: { width: 123, height: 45, fps: 7 } }).canvas, { width: 1920, height: 1080, fps: 60 });
   assert.deepEqual(planScene({ canvas: { width: 2560, height: 1440, fps: 30 } }).canvas, { width: 2560, height: 1440, fps: 30 });
 });
+
+test("plan: Studio's selected frame for a layer it draws itself, only when no layer of the scene is selected", () => {
+  const withFrame = (selection, pick) => planScene({ ...base(), layers: base().layers.map((l) => (l.id === pick ? { ...l, selected: true } : l)), selection });
+  assert.deepEqual(withFrame({ x: 10.4, y: 20.6, w: 300.2, h: 0.4 }).selection, { x: 10, y: 21, w: 300, h: 1 });
+  assert.equal(withFrame({ x: 10, y: 20, w: 300, h: 100 }, "L-cam").selection, null, "the scene's own selected layer wins");
+  for (const bad of [null, undefined, "x", { x: 0, y: 0, w: 0, h: 10 }, { x: 0, y: 0, w: 10, h: -1 }, { x: "a", y: 0, w: 1, h: 1 }, { x: 1e9, y: 0, w: 1, h: 1 }, { x: 0, y: 0, w: Infinity, h: 1 }]) {
+    assert.equal(withFrame(bad).selection, null, JSON.stringify(bad));
+  }
+  assert.equal(planScene(base()).selection, null);
+});
