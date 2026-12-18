@@ -12,8 +12,11 @@ const withEngine = fs.existsSync("vendor/obs-studio-node/obs64.exe");
 // The engine's libraries that came unsigned (scripts/unsigned-binaries.cjs): signed as ours, or Windows' Smart App
 // Control may block one and the engine doesn't start, or starts without capture or overlays. Its programs (.exe) are
 // signed as ours anyway, except the game-capture helpers below.
-const { unsignedBinaries, signEntries, electronSigningEntries } = require("./scripts/unsigned-binaries.cjs");
+const { OBS_SIGNED_HELPERS, unsignedBinaries, presignedEngineFiles, signEntries, electronSigningEntries } = require("./scripts/unsigned-binaries.cjs");
+const { azureSignOptions, PRESIGNED_LIST } = require("./scripts/azure-signing.cjs");
 const engineLibraries = withEngine ? signEntries("obs-studio-node", unsignedBinaries("vendor/obs-studio-node").filter((f) => !/\.exe$/i.test(f))) : [];
+// CI signs the engine before this runs, once per engine version (scripts/presign-engine.mjs): those files aren't signed again.
+const presigned = withEngine ? signEntries("obs-studio-node", presignedEngineFiles("vendor/obs-studio-node", PRESIGNED_LIST)).map((e) => `!${e}`) : [];
 // npm's predist step downloads the pinned Electron runtime before electron-builder loads this config. The packager
 // matches the unsigned DLLs that live next to the app by their bare name.
 const electronLibraries = electronSigningEntries("node_modules/electron/dist");
@@ -38,14 +41,9 @@ module.exports = {
     // OBS's game-capture helpers keep OBS's own signature. They inject into games, and antivirus trusts them by OBS's
     // signature and hashes; re-signed as ours they look like a new, unknown injector (Norton flagged it). Everything
     // else that is an .exe is signed as ours, and so is every library (engine or Electron) that came unsigned.
-    signExts: [...engineLibraries, ...electronLibraries, "!inject-helper32.exe", "!inject-helper64.exe", "!get-graphics-offsets32.exe", "!get-graphics-offsets64.exe"],
+    signExts: [...engineLibraries, ...electronLibraries, ...presigned, ...OBS_SIGNED_HELPERS.map((f) => `!${f}`)],
     // Signed with Azure Artifact Signing; electron-builder reads AZURE_TENANT_ID, AZURE_CLIENT_ID and AZURE_CLIENT_SECRET from the environment.
-    azureSignOptions: {
-      publisherName: "WhosLive Inc.",
-      endpoint: "https://eus.codesigning.azure.net",
-      codeSigningAccountName: "whoslivesigning",
-      certificateProfileName: "WhosLiveStudio",
-    },
+    azureSignOptions,
   },
   // "always": a fresh install or reinstall puts the desktop shortcut back, even if it was lost before.
   // include: closes only what runs from this install folder, OBS's engine included (assets/installer.nsh).
