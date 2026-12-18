@@ -151,3 +151,36 @@ export function sameTransform(a, b) {
     a.crop.left === b.crop.left && a.crop.top === b.crop.top && a.crop.right === b.crop.right && a.crop.bottom === b.crop.bottom
   );
 }
+
+/* ---------------- the preview window ---------------- */
+
+/**
+ * Room around the picture in each preview (main and vertical), in OBS pixels (OBS takes about half as much above and
+ * below). OBS draws
+ * the selection box 1 pixel outside the layer, so with no room the side of a layer that fills the picture lands
+ * outside the preview and isn't drawn: the left side when the preview is a little taller than the picture, the bottom
+ * when it's a little wider. For a 16:9 picture, 2 is the least that keeps all four sides of the box on screen (2 at
+ * the sides, 1 above and below), and it moves the picture in by at most 2 pixels from where Studio placed the tile.
+ */
+export const PREVIEW_UI_ROOM = 2;
+
+/**
+ * Where the preview window goes when Studio's rect is the picture itself (`picture: true`): that rect grown by the room
+ * OBS keeps around the picture (PREVIEW_UI_ROOM at the sides; above and below, the same in proportion to the canvas,
+ * rounded down as OBS does), so OBS draws the picture right on Studio's rect, where Studio's own editing handles are,
+ * and its selection box just outside it. Device pixels; never left of or above the window.
+ */
+export function pictureWindow(rect, canvas) {
+  const w = canvas?.width > 0 ? canvas.width : 1920;
+  const h = canvas?.height > 0 ? canvas.height : 1080;
+  const dx = PREVIEW_UI_ROOM;
+  const dy = Math.floor((PREVIEW_UI_ROOM * h) / w);
+  const x = rect.x - dx;
+  const y = rect.y - dy;
+  return {
+    x: Math.max(0, x),
+    y: Math.max(0, y),
+    width: rect.width + dx * 2 + Math.min(0, x),
+    height: rect.height + dy * 2 + Math.min(0, y),
+  };
+}
