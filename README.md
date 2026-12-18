@@ -28,6 +28,25 @@ and `capture.restore` in `src/preload.js`.
 Studio registers the agent's talk key with the app (`shortcuts.register` in `src/preload.js`) so it works while a game
 has focus. A key another app already holds isn't taken from it, and a page's keys are let go when it reloads or closes.
 
+## Facebook viewer names
+
+Facebook's own connection (Studio's Connect Facebook) leaves out who is commenting on a personal profile's live, so
+Studio showed "Facebook user". The app can read the names off the live's page instead, the way the streamer sees them:
+
+- Once: Studio's Connections has the streamer sign in to Facebook in a window of the app (`facebook.signIn()`). It's
+  Facebook's own sign-in page; the app never sees the password and keeps the sign-in in its own storage
+  (`persist:facebook`), apart from Studio's pages and browser sources. `facebook.signOut()` removes it.
+- While live: Studio passes the live's facebook.com address to `facebook.watch(url)`. The app opens it in a hidden,
+  muted window of that sign-in and reads each comment's name and words every second (`src/facebookPage.js`). Studio
+  gets them as `comments` events and a `state` event every 5 s (`reading`, with a count only). Facebook's pages stay on
+  facebook.com, get no camera, microphone or other access, and nothing is clicked, typed or posted on Facebook.
+- The reading stops at `facebook.stop()`, or when Studio's page reloads or closes. Facebook signing the app out shows up
+  as the `signed-out` state.
+
+Facebook's terms allow reading its pages by automated means only with its permission, and Facebook can change its
+pages at any time; when it does, names fall back to what Facebook's connection gives until `src/facebookPage.js` is
+updated. `src/facebook.js` (windows), `src/facebookRules.js` (what it accepts), `src/facebook-preload.js` (the reader).
+
 ## Building
 
 ```
