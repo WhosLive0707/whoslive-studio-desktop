@@ -8,6 +8,7 @@ import { captureKeyOk, findAgain, rememberPick } from "./captureMemory.js";
 import { CHANNEL, OFFICIAL } from "./channel.js";
 import { closeConfirmed, closeDecision, LIVE_CLOSE_DIALOG } from "./closeGuard.js";
 import { EngineClient, engineAvailable, recordingsDir } from "./engine/client.js";
+import { FacebookReader } from "./facebook.js";
 import { EARLY_IDLE_MS, idleEarly } from "./engine/early.js";
 import { OverlayFeed } from "./engine/overlayFeed.js";
 import { OutputWindow } from "./outputWindow.js";
@@ -60,6 +61,8 @@ let updates = null;
 /** Title-bar update notice. Not part of the page and not an OBS source. */
 let banner = null;
 let sources;
+/** Facebook viewer names (src/facebook.js): the app's own Facebook sign-in and the hidden page it reads a live from. */
+let facebook = null;
 const obs = new ObsReader();
 /** app-events.log (appLog.js): why a stream ended when the engine only says "stopped". */
 let appLogFn = null;
@@ -246,8 +249,19 @@ function sender(e) {
 function setUpBridge() {
   ipcMain.on("desktop:hello", (e) => {
     const ok = isTrusted(e.senderFrame?.url);
-    e.returnValue = { trusted: ok, version: app.getVersion(), platform: process.platform, engine: engineAvailable(), signIn: ok && schemeReady ? SCHEME : null };
+    e.returnValue = { trusted: ok, version: app.getVersion(), platform: process.platform, engine: engineAvailable(), signIn: ok && schemeReady ? SCHEME : null, facebook: ok };
   });
+  // Facebook viewer names: the trusted Studio page signs the app in to Facebook and has it read its live's page.
+  ipcMain.handle("facebook:status", (e) => (sender(e), facebook.status()));
+  ipcMain.handle("facebook:signIn", (e) => {
+    const owner = sender(e);
+    return facebook.signIn(BrowserWindow.fromWebContents(owner) ?? win);
+  });
+  ipcMain.handle("facebook:signOut", (e) => (sender(e), facebook.signOut()));
+  ipcMain.handle("facebook:watch", (e, url) => facebook.watch(sender(e), String(url ?? "")));
+  ipcMain.handle("facebook:stop", (e) => (facebook.stop(sender(e)), true));
+  // From the hidden Facebook page only (FacebookReader.fromPage checks which window sent it).
+  ipcMain.on("fb:reader", (e, msg) => facebook.fromPage(e.sender, msg));
   ipcMain.handle("bs:open", (e, o) => {
     const owner = sender(e);
     if (!localPageOk(o?.url)) throw new Error("A local page opens only after an OBS import brought it in");
@@ -508,12 +522,14 @@ function watch(wc) {
   });
   wc.on("destroyed", () => {
     sources.closeAllFor(wc);
+    facebook?.stop(wc, true);
     dropShortcuts(wc);
     if (menuItems.delete(wc)) buildMenu();
   });
   wc.on("did-start-navigation", (d) => {
     if (!d.isMainFrame || d.isSameDocument) return;
     sources.closeAllFor(wc);
+    facebook?.stop(wc, true);
     dropShortcuts(wc);
     if (menuItems.delete(wc)) buildMenu();
   });
@@ -767,6 +783,7 @@ app.whenReady().then(() => {
   refreshTrusted();
   sources = new BrowserSources();
   app[UA_FALLBACK] = chromeIdentity(app[UA_FALLBACK] ?? "");
+  facebook = new FacebookReader({ preload: path.join(DIST, "facebook-preload.cjs"), icon: ICON, log: appLog });
   setUpSession();
   registerScheme();
   setUpBridge();
