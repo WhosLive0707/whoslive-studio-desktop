@@ -42,9 +42,9 @@ export function ffmpegUnusable(link) {
   return /^bridge:(spawn|exit:)/.test(link.closedWhy) || link.closedWhy === "obs:-2";
 }
 
-/** Only WhosLive's relay (or a local one in tests). */
+/** Only WhosLive's relays: relay 1, the scaler's rN relays, or a local one in tests. */
 export function relayUrlOk(url) {
-  return typeof url === "string" && (/^wss:\/\/(studio-)?relay\.whoslive\.io\/[^\s]*$/.test(url) || /^wss?:\/\/127\.0\.0\.1:\d+\/[^\s]*$/.test(url));
+  return typeof url === "string" && (/^wss:\/\/(studio-|r[0-9]{1,3}\.)?relay\.whoslive\.io\/[^\s]*$/.test(url) || /^wss?:\/\/127\.0\.0\.1:\d+\/[^\s]*$/.test(url));
 }
 
 /** A free TCP port on 127.0.0.1. */
