@@ -1,3 +1,4 @@
+import { cleanFilters, cleanSettings, mayUseSource } from "./obsKit.js";
 import { withOverlayCap } from "./overlayPace.js";
 
 // Studio's sources as OBS inputs: which OBS source type, with which settings. Pure (tested without OBS).
@@ -20,7 +21,7 @@ const winPath = (p) => /^[A-Za-z]:\\[^<>"|?*]+$/.test(p) || /^\\\\[^<>"|?*]+$/.t
 export const MASK_ALPHA = "mask_alpha_filter.effect";
 
 /** The kinds a chroma key or mask goes on. */
-const EFFECT_KINDS = new Set(["camera", "image", "media"]);
+const EFFECT_KINDS = new Set(["camera", "image", "media", "ndi"]);
 
 /**
  * OBS chroma key (0xRRGGBB) and a mask file, on a camera, image or video file. A bad value is left off, the source
@@ -62,6 +63,8 @@ export const KINDS = {
   media: "ffmpeg_source",
   browser: "browser_source",
   overlay: "browser_source",
+  /** Another PC's or app's picture and sound over the network (obs-ndi). Needs NDI's runtime on this PC. */
+  ndi: "ndi_source",
   color: "color_source_v3",
   // The vertical picture's main picture: a private copy of the main scene (host.js), sharp or as a soft backdrop.
   program: "scene",
@@ -69,25 +72,36 @@ export const KINDS = {
 };
 
 /** Kinds that only make sound (no scene item). */
-export const AUDIO_ONLY = new Set(["mic", "speakers", "app-audio"]);
+export const AUDIO_ONLY = new Set(["mic", "speakers", "app-audio", "obs-sound"]);
+
+/** Kinds that take the streamer's own OBS filters: everything but Studio's pages and the vertical's program copies. */
+const NO_FILTERS = new Set(["overlay", "program", "program-blur"]);
 
 /**
  * One Studio source as an OBS input: { id, obsId, settings }. Null when the source isn't valid (never a guess).
- * `canvas`: the program's base size (overlays fill it).
+ * `canvas`: the program's base size (overlays fill it). `allowed(path)`: files an OBS source or filter may open (obsKit.js).
  */
-export function toInput(src, canvas = { width: 1920, height: 1080 }) {
+export function toInput(src, canvas = { width: 1920, height: 1080 }, allowed = () => false) {
   if (!src || typeof src !== "object") return null;
   const id = str(src.id, 64);
   if (!ID.test(id)) return null;
-  const kind = str(src.kind, 20);
-  const obsId = KINDS[kind];
+  // "obs": any other source OBS or a plugin has. One that only makes sound goes on its own channel, like a mic.
+  const any = src.kind === "obs" && mayUseSource(src.obsId);
+  const kind = any ? (src.sound === true ? "obs-sound" : "obs") : str(src.kind, 20);
+  const obsId = any ? src.obsId : KINDS[kind];
   if (!obsId) return null;
-  const filters = effectFilters({ ...src, kind });
+  // Studio's own chroma key and mask first, then the streamer's OBS filters in their order.
+  const own = NO_FILTERS.has(kind) ? [] : cleanFilters(src.filters, allowed).map((f) => ({ name: `f-${f.id}`, obsId: f.obsId, on: f.on, settings: f.settings, ...(f.ask ? { ask: f.ask } : {}) }));
+  const effects = effectFilters({ ...src, kind });
+  const filters = own.length ? [...(effects ?? []), ...own] : effects;
   // `circle`: this picture draws every layer of this source round (Studio only sends it when they all are). It's the
   // picture's, not the OBS source's: the other picture can show the same camera as a rectangle.
   const circle = src.mask === "circle" && EFFECT_KINDS.has(kind);
   const s = (settings) => ({ id, kind, obsId, settings, ...(kind === "camera" ? { audio: bool(src.audio, false) } : {}), ...(filters ? { filters } : {}), ...(circle ? { circle: true } : {}) });
   switch (kind) {
+    case "obs":
+    case "obs-sound":
+      return s(cleanSettings(src.settings, allowed));
     case "display": {
       const monitor = str(src.monitor);
       if (!monitor) return null;
@@ -127,6 +141,18 @@ export function toInput(src, canvas = { width: 1920, height: 1080 }) {
         audio_output_mode: 0,
         deactivate_when_not_showing: false,
         active: true,
+      });
+    }
+    case "ndi": {
+      const name = str(src.name);
+      if (!name) return null;
+      return s({
+        ndi_source_name: name,
+        // Kept connected while another scene is up (0), so switching back is instant; the full picture, not the preview one.
+        ndi_behavior: 0,
+        ndi_bw_mode: src.lowBandwidth === true ? 1 : 0,
+        ndi_recv_hw_accel: true,
+        ndi_audio: bool(src.audio, true),
       });
     }
     case "mic":

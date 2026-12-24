@@ -5,7 +5,7 @@
 // in a capture driver or encoder takes down the engine, never Studio's window: client.js restarts it.
 //
 // Messages in: { id, type, args } (see HANDLERS). Replies: { id, ok, result | error }. Events out: { event, data }.
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { open as openFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -16,6 +16,8 @@ import { materializeSource, winMediaDir } from "./mediaFiles.js";
 import { diffScene, emptyDiff, planScene } from "./scene.js";
 import { CLIP_NAME, CLIP_SECONDS, CLIPS_ON, RECORDING_FORMAT, RECORDING_MUXER, RECORDING_NAME, recordingError, recordingKbps } from "./recording.js";
 import { ffmpegUnusable, RelayLink } from "./relay.js";
+import { catalog, cleanSettings, describeProps, mayUseFilter, mayUseSource, OBS_ID, offered, pathKey, versionOf } from "./obsKit.js";
+import { loadError } from "./plugins.js";
 import { AUDIO_ONLY, MASK_ALPHA } from "./sources.js";
 import { circleInner, circleItem } from "./circleLayer.js";
 import { beginEnginePriority, processPriorityFor } from "./priority.js";
@@ -104,7 +106,7 @@ const st = {
   // id -> { input, plan, at }. Released after PARK_MS unused, or oldest first past PARK_MAX (parkSweep).
   parked: new Map(),
   // Chroma key / mask we added, so a later scene can take them off without touching the opacity or gain filters.
-  sourceFilters: new Map(),
+  sourceFilters: new Map(), // studio id -> [{ spec, f }]
   filterKey: new Map(),
   // Overlay page id ("m0", "v1") -> fps the page asked for while it is or isn't animating. Not written into the plan,
   // so a scene update that still says 30 doesn't undo an idle page.
@@ -121,6 +123,15 @@ const st = {
   // browser page. `later`: this engine loads it on demand; `loaded`: tried (`ok`: and it loaded); `since`: when Studio
   // first asked for one; `warmMs`: how long the antivirus took over its files.
   browser: { later: false, loaded: false, ok: false, warmed: false, warmMs: null, since: null, timer: null, bin: "", data: "", folder: "" },
+  // Files and folders (ending "\\") the streamer picked in the app's own dialog, as pathKey: what OBS sources may open.
+  picked: new Set(),
+  // What OBS has besides Studio's own sources (obsCatalog), read once plugins are in.
+  catalog: null,
+  // The streamer's own plugins that loaded ({ id, ok, error }).
+  plugins: [],
+  // A scene switch in progress: { tr, old, timer } (startTransition).
+  switching: null,
+  vcam: false,
   // When Studio's last call came in or finished: the overlay part loads in a quiet moment.
   lastCallAt: 0,
 };
@@ -132,7 +143,7 @@ export const PARK_MAX = 2;
 /** Kinds that are never parked. Game capture holds a hook in the game; a browser source is a whole Chromium page
  *  (an overlay plane draws at 30 fps until it says it's idle). Sound-only sources stay on their own channel. The
  *  vertical picture's program copies are scenes. A media file is cheap to reopen and would keep looping unwatched. */
-const NO_PARK = new Set(["overlay", "program", "program-blur", "mic", "speakers", "app-audio", "media", "game", "browser"]);
+const NO_PARK = new Set(["overlay", "program", "program-blur", "mic", "speakers", "app-audio", "media", "game", "browser", "obs", "obs-sound"]);
 
 const emit = (event, data) => parent.postMessage({ event, data });
 const log = (stage, level, msg) => emit("log", { stage, level, msg: String(msg).slice(0, 500) });
@@ -172,7 +183,8 @@ function raisePriority(osn) {
   }
 }
 
-function init({ dir, appData, version, recordings, failedEncoders, bridge }) {
+function init({ dir, appData, version, recordings, failedEncoders, bridge, plugins, picked }) {
+  addPicked({ paths: picked });
   if (typeof recordings === "string" && recordings) st.recordings = recordings;
   // An earlier engine this session found ffmpeg.exe unusable (the app remembers): straight to the built-in bridge.
   if (bridge === "js") st.bridge = "js";
@@ -241,6 +253,7 @@ function init({ dir, appData, version, recordings, failedEncoders, bridge }) {
   // obs-studio-node only polls the meters from the worker that RegisterSourceCallback starts: without it no levels ever
   // arrive (every meter in Studio stays empty and Scale to sound never moves).
   osn.NodeObs.RegisterSourceCallback(() => undefined);
+  loadPlugins(plugins);
   st.ctx = osn.VideoFactory.create();
   setCanvas({ width: 1920, height: 1080, fps: 60 });
   st.scene = osn.SceneFactory.create("wl-program");
@@ -253,6 +266,220 @@ function init({ dir, appData, version, recordings, failedEncoders, bridge }) {
   st.timers.push(setInterval(statsTick, 1000));
   st.timers.push(setInterval(() => parkSweep(), 30_000));
   return { ready: true, encoders: osn.VideoEncoderFactory.types(), priority: st.priority };
+}
+
+/* ---------------- everything OBS has: its sources, filters, transitions and the streamer's plugins (obsKit.js) ---------------- */
+
+/** Only from the app (main.js), after its own file dialog: never one of Studio's calls. */
+function addPicked({ paths } = {}) {
+  for (const p of Array.isArray(paths) ? paths.slice(0, 2000) : []) if (typeof p === "string" && p) st.picked.add(pathKey(p));
+  return { ok: true };
+}
+
+/** A file OBS may open for a source or filter: picked by the streamer (or in a folder they picked), or the engine's own. */
+function pathAllowed(p) {
+  const key = pathKey(path.win32.normalize(String(p).trim()));
+  if (key.split("\\").includes("..")) return false;
+  if (st.picked.has(key)) return true;
+  if (st.dir && key.startsWith(`${pathKey(st.dir)}\\data\\`)) return true;
+  for (const f of st.picked) if (f.endsWith("\\") && (key.startsWith(f) || `${key}\\` === f)) return true;
+  return false;
+}
+
+/**
+ * The streamer's own plugins, which they turned on in the app (plugins.js): loaded before any source is made. The one
+ * loading is written down first, so if it takes the engine with it the app knows which one and leaves it out next time.
+ */
+function loadPlugins(list) {
+  const mark = st.appData ? path.join(st.appData, "plugin-loading.json") : "";
+  for (const p of Array.isArray(list) ? list.slice(0, 100) : []) {
+    if (typeof p?.id !== "string" || typeof p.bin !== "string" || !existsSync(p.bin)) continue;
+    let error = "";
+    const t0 = Date.now();
+    try {
+      if (mark) writeFileSync(mark, JSON.stringify({ id: p.id }));
+      const m = st.osn.ModuleFactory.open(p.bin, typeof p.data === "string" ? p.data : "");
+      if (m?.initialize?.() !== true) error = loadError("");
+    } catch (e) {
+      error = loadError(e?.message ?? e);
+      log("plugin", "error", `${p.id}: ${e?.message ?? e}`);
+    }
+    if (mark) rmSync(mark, { force: true });
+    st.plugins.push({ id: p.id, ok: !error, ...(error ? { error } : {}) });
+    emit("startup", { step: "plugin", plugin: p.id, ok: !error, ms: Date.now() - t0 });
+  }
+}
+
+const typesOf = (factory) => {
+  try {
+    return factory?.types?.() ?? [];
+  } catch {
+    return [];
+  }
+};
+
+/** What Studio can add besides its own sources: OBS's and the plugins' sources, filters and transitions, by name. */
+function obsCatalog() {
+  const osn = st.osn;
+  const flags = (id) => {
+    try {
+      return Number(osn.Global.getOutputFlagsFromId?.(id)) || 0;
+    } catch {
+      return 0;
+    }
+  };
+  st.catalog ??= catalog({ sources: typesOf(osn.InputFactory), filters: typesOf(osn.FilterFactory), transitions: typesOf(osn.TransitionFactory) }, flags);
+  return { ...st.catalog, plugins: st.plugins };
+}
+
+/** The live OBS object a settings panel is about, or a private one made just to read its settings (`temp`). */
+function obsTarget({ source, filter, type, obsId, settings }) {
+  const osn = st.osn;
+  const live = typeof source === "string" ? st.inputs.get(source) ?? st.parked.get(source)?.input : null;
+  if (live && !filter) return { o: live, temp: false };
+  if (live && filter) {
+    const f = st.sourceFilters.get(source)?.find((x) => x.spec.name === `f-${filter}`)?.f;
+    if (f) return { o: f, temp: false };
+  }
+  if (typeof obsId !== "string" || !OBS_ID.test(obsId)) return null;
+  const clean = cleanSettings(settings, pathAllowed);
+  const name = `wl-look-${Date.now()}`;
+  if (type === "filter" && mayUseFilter(obsId)) return { o: osn.FilterFactory.create(obsId, name, clean), temp: true };
+  if (type === "transition" && typesOf(osn.TransitionFactory).includes(obsId)) return { o: osn.TransitionFactory.createPrivate(obsId, name, clean), temp: true };
+  if (type === "source" && mayUseSource(obsId)) return { o: osn.InputFactory.createPrivate(obsId, name, clean), temp: true };
+  return null;
+}
+
+/**
+ * One source's, filter's or transition's settings as OBS describes them, after an optional change (`set`: { name:
+ * value }) or button press (`press`). A change is made on the live one, so it shows at once, and OBS then says which
+ * other settings appear or go. Studio keeps `settings` and sends them with its scene.
+ */
+function obsProps(args) {
+  const t = obsTarget(args ?? {});
+  if (!t) return { props: [], settings: {}, gone: true };
+  try {
+    if (args.set && typeof args.set === "object") {
+      const dropped = [];
+      const change = cleanSettings(args.set, pathAllowed, dropped);
+      if (dropped.length) for (const d of offered(describeProps(t.o.properties), dropped)) change[d.key] = d.path;
+      if (Object.keys(change).length) {
+        t.o.update(change);
+        for (const name of Object.keys(change)) {
+          try {
+            t.o.properties.get(name)?.modified?.();
+          } catch {
+            /* a setting OBS has no field for */
+          }
+        }
+      }
+    }
+    if (typeof args.press === "string") {
+      const p = t.o.properties.get(args.press);
+      p?.buttonClicked?.(t.o);
+    }
+    return { props: describeProps(t.o.properties), settings: { ...(t.o.settings ?? {}) } };
+  } finally {
+    if (t.temp) {
+      try {
+        t.o.release();
+      } catch {
+        /* gone */
+      }
+    }
+  }
+}
+
+/** OBS's virtual camera: the main picture as a webcam in Zoom, Discord and so on. Windows asks before it's installed. */
+function virtualCamera({ op } = {}) {
+  const n = st.osn.NodeObs;
+  const status = () => {
+    let installed = 0;
+    try {
+      installed = Number(n.OBS_service_isVirtualCamPluginInstalled?.()) || 0;
+    } catch {
+      /* this build can't say */
+    }
+    return { installed: installed !== 0, on: st.vcam };
+  };
+  if (op === "install") n.OBS_service_installVirtualCamPlugin();
+  else if (op === "start" && !st.vcam) {
+    if (!status().installed) return status();
+    n.OBS_service_createVirtualCam();
+    n.OBS_service_updateVirtualCam(0, "");
+    n.OBS_service_startVirtualCam();
+    st.vcam = true;
+  } else if (op === "stop" && st.vcam) {
+    n.OBS_service_stopVirtualCam();
+    st.vcam = false;
+  }
+  return status();
+}
+
+/** How long a transition's old picture is kept: a stinger's own video decides its length, up to this. */
+const STINGER_MS = 20_000;
+
+/**
+ * A scene switch with one of OBS's transitions. Studio's scene stays the one OBS scene it always was: what's on screen
+ * now is copied into a second one, the switch is made underneath, and the transition runs from the copy to the scene.
+ * Returns what starts it (once the new layers are in), or null for a plain cut.
+ */
+function startTransition(t) {
+  if (!t || typeof t !== "object" || !st.plan?.layers.length) return null;
+  const obsId = typeof t.obsId === "string" ? t.obsId : "";
+  if (versionOf(obsId).base === "cut_transition" || !typesOf(st.osn.TransitionFactory).includes(obsId)) return null;
+  const osn = st.osn;
+  endTransition();
+  let old = null, tr = null;
+  try {
+    // ESceneDupType.Refs: the same sources, not new ones (a camera opens once).
+    old = st.scene.duplicate("wl-program-before", 0);
+    for (const it of old.getItems()) {
+      // The vertical picture and the preview's selection box live in the scene too, on their own canvas: not in the copy.
+      if (["wl-vertical", "wl-selection-box", "wl-vertical-selection-box"].includes(it.source?.name)) it.remove();
+      else it.video = st.ctx;
+    }
+    tr = osn.TransitionFactory.create(obsId, `wl-switch-${Date.now()}`, cleanSettings(t.settings, pathAllowed));
+    tr.set(old);
+  } catch (e) {
+    log("transition", "error", `${obsId}: ${e?.message ?? e}`);
+    for (const x of [tr, old]) {
+      try {
+        x?.release();
+      } catch {
+        /* gone */
+      }
+    }
+    return null;
+  }
+  const ms = Math.max(50, Math.min(20_000, Math.round(Number(t.ms)) || 300));
+  st.switching = { tr, old, timer: null };
+  osn.Global.setOutputSource(0, tr);
+  return () => {
+    if (st.switching?.tr !== tr) return;
+    tr.start(ms, st.scene);
+    st.switching.timer = setTimeout(endTransition, versionOf(obsId).base === "obs_stinger_transition" ? STINGER_MS : ms + 250);
+  };
+}
+
+/** The switch is over (or another one starts): the scene straight on air again, the copy gone. */
+function endTransition() {
+  const s = st.switching;
+  if (!s) return;
+  st.switching = null;
+  clearTimeout(s.timer);
+  try {
+    st.osn?.Global.setOutputSource(0, st.transition);
+  } catch {
+    /* going down */
+  }
+  for (const x of [s.tr, s.old]) {
+    try {
+      x.release();
+    } catch {
+      /* gone */
+    }
+  }
 }
 
 /* ---------------- the overlay part (OBS's browser source, loaded on demand) ---------------- */
@@ -340,6 +567,8 @@ async function shutdown() {
     for (const v of st.volmeters.values()) v.destroy();
     for (const { fader } of st.faders.values()) fader.destroy();
     for (const ch of st.channels.values()) osn.Global.setOutputSource(ch, null);
+    endTransition();
+    if (st.vcam) virtualCamera({ op: "stop" });
     dropVertical();
     for (const { item } of st.items.values()) item.remove();
     dropCircles("main");
@@ -386,8 +615,35 @@ function setCanvasOf(ctx, { width, height, fps }, outSize) {
 
 /* ---------------- devices ---------------- */
 
+/** Whether OBS has this kind of source (a plugin that didn't load has none). */
+function hasInput(type) {
+  try {
+    return st.osn.InputFactory.types().includes(type);
+  } catch {
+    return false;
+  }
+}
+
 /** Every camera/capture card, mic/line-in, speaker, monitor, window and app with sound, by the names Windows uses. */
-function devices() {
+/** Why NDI isn't there: "missing" (its runtime isn't installed), "old" (it's too old), or "" when OBS doesn't say. */
+function ndiWhy() {
+  try {
+    const f = (st.osn.NodeObs.OBS_API_getModuleLoadFailures?.() ?? []).map((x) => String(x?.code));
+    return f.includes("NDI_RUNTIME_VERSION_MISMATCH") ? "old" : f.includes("NDI_RUNTIME_NOT_FOUND") ? "missing" : "";
+  } catch {
+    return "";
+  }
+}
+
+/** The lists that only read what's open or on the network: safe while live, unlike a look at every camera and mic. */
+const LIVE_LISTS = {
+  games: ["game_capture", "window"],
+  windows: ["window_capture", "window"],
+  ndi: ["ndi_source", "ndi_source_name"],
+};
+
+/** `only`: just these of LIVE_LISTS (a menu opened while live). Without it, everything. */
+function devices(args) {
   const osn = st.osn;
   const list = (fn) => {
     try {
@@ -412,13 +668,22 @@ function devices() {
       }
     }
   };
+  // NDI's sources, or null when the plugin didn't load: NDI's runtime isn't installed on this PC.
+  const read = (name) => {
+    const [type, prop] = LIVE_LISTS[name];
+    if (name === "ndi" && !hasInput(type)) return null;
+    return fromProp(type, prop);
+  };
+  if (Array.isArray(args?.only)) return Object.fromEntries(args.only.filter((k) => Object.hasOwn(LIVE_LISTS, k)).map((k) => [k, read(k)]));
   return {
     cameras: list("OBS_settings_getVideoDevices"),
     mics: list("OBS_settings_getInputAudioDevices"),
     speakers: list("OBS_settings_getOutputAudioDevices"),
     monitors: fromProp("monitor_capture", "monitor_id"),
-    windows: fromProp("window_capture", "window"),
-    games: fromProp("game_capture", "window"),
+    windows: read("windows"),
+    games: read("games"),
+    ndi: read("ndi"),
+    ndiWhy: hasInput("ndi_source") ? "" : ndiWhy(),
     apps: fromProp("wasapi_process_output_capture", "window"),
     encoders: osn.VideoEncoderFactory.types().map((id) => encoderInfo(id)).filter((e) => e.vendor !== "unknown"),
   };
@@ -611,7 +876,7 @@ function syncPrograms() {
 }
 
 function setScene(scene) {
-  const next = planScene(prepareScene(scene));
+  const next = planScene(prepareScene(scene), pathAllowed);
   const canvasChanged = !st.plan || st.plan.canvas.width !== next.canvas.width || st.plan.canvas.height !== next.canvas.height || st.plan.canvas.fps !== next.canvas.fps;
   if (canvasChanged) {
     // A live stream keeps the picture it started with (the platforms need one resolution); so does a recording (one
@@ -619,9 +884,11 @@ function setScene(scene) {
     if (st.outs.has("main") || (st.rec && st.plan)) next.canvas = st.plan?.canvas ?? next.canvas;
     else setCanvas(next.canvas);
   }
+  const go = startTransition(scene?.transition);
   let changed = syncInputs(wanted(st.plan, st.vplan), wanted(next, st.vplan));
   st.plan = next;
   if (syncLayers(mainCol(), next.layers)) changed = true;
+  go?.();
   syncSelectionBox();
   if (st.vplan) {
     if (syncLayers(vCol(), st.vplan.layers)) changed = true;
@@ -647,7 +914,7 @@ function setVerticalScene(scene) {
     syncInputs(before, wanted(st.plan, null));
     return { changed: true };
   }
-  const next = planScene(prepareScene(scene));
+  const next = planScene(prepareScene(scene), pathAllowed);
   st.vOffPending = false;
   if (!st.vctx) {
     st.vctx = osn.VideoFactory.create();
@@ -2348,30 +2615,57 @@ function dropFilters(id, input) {
   st.filterKey.delete(id);
   for (const f of list) {
     try {
-      input?.removeFilter(f);
+      input?.removeFilter(f.f);
     } catch {
       /* source already gone */
     }
     try {
-      f.release?.();
+      f.f.release?.();
     } catch {
       /* gone */
     }
   }
 }
 
-/** Chroma key and mask on a camera, image or video. Only the filters we added are replaced. */
+/** A path a page asked for that isn't the streamer's own pick, when OBS itself lists it for that setting (a VST). */
+function giveOffered(f, ask) {
+  if (!ask?.length) return;
+  for (const d of offered(describeProps(f.properties), ask)) f.update({ [d.key]: d.path });
+}
+
+/** Studio's chroma key and mask, then the streamer's own filters. Only the ones we added are touched; a moved slider
+ *  changes the running filter instead of making it again (a VST would lose its window, a noise gate would pop). */
 function applyFilters(id, input, filters) {
   const key = JSON.stringify(filters ?? []);
   if (st.filterKey.get(id) === key) return;
+  const have = st.sourceFilters.get(id) ?? [];
+  const same = have.length === (filters ?? []).length && have.every((h, i) => h.spec.name === filters[i].name && h.spec.obsId === filters[i].obsId);
+  if (same && have.length) {
+    have.forEach((h, i) => {
+      const spec = filters[i];
+      try {
+        const before = JSON.stringify(h.spec.settings), after = JSON.stringify(spec.settings);
+        if (before !== after) h.f.update({ ...spec.settings });
+        if (JSON.stringify(h.spec.ask) !== JSON.stringify(spec.ask)) giveOffered(h.f, spec.ask);
+        if ((h.spec.on !== false) !== (spec.on !== false)) h.f.enabled = spec.on !== false;
+        h.spec = spec;
+      } catch (e) {
+        log("source", "error", `filter ${spec?.name}: ${e?.message ?? e}`);
+      }
+    });
+    st.filterKey.set(id, key);
+    return;
+  }
   dropFilters(id, input);
   const made = [];
   for (const spec of filters ?? []) {
     try {
       const settings = { ...spec.settings };
       const f = st.osn.FilterFactory.create(spec.obsId, obsName(`${id}-${spec.name}`), settings);
+      giveOffered(f, spec.ask);
+      if (spec.on === false) f.enabled = false;
       input.addFilter(f);
-      made.push(f);
+      made.push({ spec, f });
     } catch (e) {
       log("source", "error", `filter ${spec?.name}: ${e?.message ?? e}`);
     }
@@ -2454,6 +2748,10 @@ const HANDLERS = {
   init,
   shutdown,
   devices: need(devices),
+  obsCatalog: need(obsCatalog),
+  obsProps: need(obsProps),
+  virtualCamera: need(virtualCamera),
+  addPicked,
   setScene: need(setScene),
   setVerticalScene: need(setVerticalScene),
   setAudio: need(setAudio),
