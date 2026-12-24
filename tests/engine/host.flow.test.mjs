@@ -820,7 +820,7 @@ test("Record: the main picture to an MP4 on its own encoder, live or not; Clip s
   await h.call("init", { dir: mock, appData: tmpdir(), version: "test", recordings: dir });
   // Nothing to stop and nothing to clip yet; no recording before there's a picture.
   assert.deepEqual(await h.call("stopRecording", {}), { state: "stopped", file: "", seconds: 0 });
-  await assert.rejects(h.call("saveClip", {}), /while you're live/);
+  await assert.rejects(h.call("saveClip", {}), /replay buffer first/);
   await assert.rejects(h.call("startRecording", {}), /nothing to record/);
   await h.call("setScene", scene());
 
@@ -861,7 +861,7 @@ test("Record: the main picture to an MP4 on its own encoder, live or not; Clip s
   assert.ok(!log.some((e) => e[0] === "rb-start"), "no replay buffer while Clip is off");
   assert.ok(!h.events.some((e) => e.event === "clips" && e.data.ready));
   assert.deepEqual(log.filter((e) => e[0] === "encoder").map((e) => e[2]), ["wl-record-video", "wl-video"]);
-  await assert.rejects(h.call("saveClip", {}), /while you're live/);
+  await assert.rejects(h.call("saveClip", {}), /replay buffer first/);
 
   // The stream ends: nothing of Clip to tear down, and the recording keeps going.
   await h.call("stopStream", {});
@@ -870,7 +870,7 @@ test("Record: the main picture to an MP4 on its own encoder, live or not; Clip s
   assert.ok(!log.some((e) => e[0] === "rb-destroy"));
   assert.ok(!log.some((e) => e[0] === "rec-stop"));
   assert.ok(!log.some((e) => e[0] === "encoder-release" && e[1] === "wl-record-video"));
-  await assert.rejects(h.call("saveClip", {}), /while you're live/);
+  await assert.rejects(h.call("saveClip", {}), /replay buffer first/);
 
   const stopped = await h.call("stopRecording", {});
   assert.equal(stopped.state, "stopped");
@@ -1523,18 +1523,19 @@ test("a scene switch with a transition: from a copy of what's on screen, then cl
   await h.call("setScene", { ...withSource({ id: "plug", kind: "obs", obsId: "my_plugin_source" }, true), transition: { obsId: "wipe_transition", ms: 200, settings: { luma_softness: 0.3 } } });
   const log = h.osnLog().slice(mark);
   const at = (f) => log.findIndex(f);
-  assert.ok(log.some((e) => e[0] === "remove-item" && e[1] === "wl-vertical" && e[2] === "wl-program-before"), "the vertical picture isn't in the copy");
-  assert.ok(at((e) => e[0] === "scene-copy") < at((e) => e[0] === "add-item" && e[1] === "wl-plug" && e[2] === "wl-program"), "copied before the switch");
+  const inCopy = log.filter((e) => e[0] === "add-item" && /^wl-program-before/.test(e[2])).map((e) => e[1]);
+  assert.ok(inCopy.length > 0 && !inCopy.includes("wl-vertical"), "what's on screen is in the copy, the vertical picture isn't");
+  assert.ok(at((e) => e[0] === "scene" && /^wl-program-before/.test(e[1])) < at((e) => e[0] === "add-item" && e[1] === "wl-plug" && e[2] === "wl-program"), "copied before the switch");
   assert.ok(at((e) => e[0] === "add-item" && e[1] === "wl-plug") < at((e) => e[0] === "transition-start"), "started once the new layers are in");
   await h.call("setScene", { ...scene(5), transition: { obsId: "fade_transition", ms: 100 } });
   await new Promise((r) => setTimeout(r, 600));
   const all = h.osnLog().slice(mark);
-  assert.equal(all.filter((e) => e[0] === "scene-release" && e[1] === "wl-program-before").length, 2, "both copies gone");
+  assert.equal(all.filter((e) => e[0] === "scene-release" && /^wl-program-before/.test(e[1])).length, 2, "both copies gone");
   assert.equal(all.filter((e) => e[0] === "output-source" && e[1] === 0).at(-1)[2], "wl-transition", "back on the scene itself");
   const after = h.osnLog().length;
   await h.call("setScene", { ...scene(9), transition: { obsId: "not_a_transition", ms: 100 } });
   await h.call("setScene", { ...scene(11), transition: { obsId: "cut_transition" } });
-  assert.ok(!h.osnLog().slice(after).some((e) => e[0] === "scene-copy"), "a plain cut");
+  assert.ok(!h.osnLog().slice(after).some((e) => e[0] === "scene" && /^wl-program-before/.test(e[1])), "a plain cut");
 });
 
 test("the virtual camera: started once, stopped, and never started where it isn't installed", { skip }, async (t) => {
@@ -1565,4 +1566,57 @@ test("NDI missing: the list says why", { skip }, async (t) => {
   const d = await h.call("devices");
   assert.equal(d.ndi, null);
   assert.equal(d.ndiWhy, "missing");
+});
+
+test("the replay buffer: its own encoder, saves again and again, and a stream starting or ending never touches it", { skip }, async (t) => {
+  const dir = recFolder();
+  const h = await boot(t, {}, { recordings: dir });
+  await assert.rejects(h.call("replay", { op: "start" }), /nothing to replay/);
+  await h.call("setScene", scene());
+  assert.deepEqual(await h.call("replay", {}), { on: false, seconds: 0 });
+  await assert.rejects(h.call("saveClip", {}), /replay buffer first/);
+  assert.deepEqual(await h.call("replay", { op: "start", seconds: 999 }), { on: true, seconds: 120 });
+  const rb = h.osnLog().find((e) => e[0] === "rb-start")[1];
+  assert.equal(rb.usesStream, false);
+  assert.equal(rb.sharesStream, false);
+  assert.match(rb.encoder, /^wl-replay-video/);
+  assert.deepEqual(h.events.filter((e) => e.event === "clips").at(-1).data, { ready: true, seconds: 120, replay: true });
+  // On already: the same one.
+  await h.call("replay", { op: "start" });
+  assert.equal(h.osnLog().filter((e) => e[0] === "rb-start").length, 1);
+  const relay = await startRelay();
+  t.after(() => relay.wss.close());
+  await h.call("startStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=tok`, kbps: 6000 });
+  await h.until(() => h.events.find((e) => e.event === "open"));
+  const clip = await h.call("saveClip", {});
+  assert.ok(inFolder(clip.file, dir) && clip.seconds === 120);
+  // The link to the relay drops mid-stream: what used to hang the engine.
+  for (const c of relay.wss.clients) c.terminate();
+  await h.until(() => h.events.find((e) => e.event === "closed"), 6000);
+  assert.ok(!h.osnLog().some((e) => e[0] === "rb-stop" || e[0] === "rb-destroy"), "still running");
+  assert.deepEqual(await h.call("replay", {}), { on: true, seconds: 120 });
+  await h.call("saveClip", {});
+  assert.deepEqual(await h.call("replay", { op: "stop" }), { on: false, seconds: 0 });
+  await h.until(() => h.osnLog().some((e) => e[0] === "encoder-release" && /^wl-replay-video/.test(e[1])));
+  const order = h.osnLog().map((e) => e[0]).filter((x) => x.startsWith("rb-"));
+  assert.deepEqual(order.slice(-2), ["rb-stop", "rb-destroy"], "let go only after it stopped");
+  assert.deepEqual(h.events.filter((e) => e.event === "clips").at(-1).data, { ready: false });
+  assert.deepEqual(await h.call("replay", { op: "start", seconds: 30 }), { on: true, seconds: 30 }, "and on again");
+});
+
+test("a replay buffer that can't start says so and leaves nothing behind", { skip }, async (t) => {
+  const h = await boot(t, { MOCK_RB_FAIL: "1" }, { recordings: recFolder() });
+  await h.call("setScene", scene());
+  await assert.rejects(h.call("replay", { op: "start" }), /couldn't start/);
+  await h.until(() => h.osnLog().some((e) => e[0] === "rb-destroy"));
+  assert.deepEqual(await h.call("replay", {}), { on: false, seconds: 0 });
+});
+
+test("OBS never says the replay buffer stopped: it's never pulled out from under OBS, and the engine carries on", { skip, timeout: 30_000 }, async (t) => {
+  const h = await boot(t, { MOCK_RB_NO_STOP: "1" }, { recordings: recFolder() });
+  await h.call("setScene", scene());
+  await h.call("replay", { op: "start" });
+  assert.deepEqual(await h.call("replay", { op: "stop" }), { on: false, seconds: 0 });
+  assert.ok(!h.osnLog().some((e) => e[0] === "rb-destroy"));
+  await h.call("setScene", scene());
 });
