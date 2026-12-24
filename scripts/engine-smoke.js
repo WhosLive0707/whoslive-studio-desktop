@@ -425,7 +425,10 @@ app.whenReady().then(async () => {
     Object.assign(got, { bytes: 0, chunks: [], ended: false });
     await client.call("startStream", { url: `ws://127.0.0.1:${wss.address().port}/ingest?t=smoke-both`, kbps: 3000, prefer: "obs_x264" });
     await client.call("startStream", { url: `ws://127.0.0.1:${vss.address().port}/ingest?t=smoke-v`, kbps: 3000, prefer: "obs_x264", canvas: "vertical" });
-    await new Promise((r) => setTimeout(r, LONG_S * 1000));
+    for (let i = 0; i < LONG_S / 10; i++) {
+      await new Promise((r) => setTimeout(r, 10_000));
+      step(`both live, ${(i + 1) * 10} s: ${load()}; relay got ${got.bytes} and ${vgot.bytes}`);
+    }
     await client.call("stopStream", { canvas: "vertical" });
     await client.call("stopStream");
     const closedBoth = () => ["main", "vertical"].every((c) => events.slice(longFrom).some((e) => e.event === "closed" && (e.data?.canvas ?? "main") === c));

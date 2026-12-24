@@ -15,7 +15,7 @@ import { Readable } from "node:stream";
 export const OSN_VERSION = "0.27.33";
 export const OSN_SHA256 = "36b3251335f9bdda57f3fba372394c1f42d92a083a16bab3cad1c0aaa24d74f5";
 /** Bumped whenever what happens after the checksum changes, so an older vendor/ copy is fetched again. */
-const PREPARED = `${OSN_VERSION} prepared-2`;
+const PREPARED = `${OSN_VERSION} prepared-1`;
 const url = `https://s3-us-west-2.amazonaws.com/obsstudionodes3.streamlabs.com/osn-${OSN_VERSION}-release-win64.tar.gz`;
 const tgz = "vendor/osn.tar.gz";
 const DIR = "vendor/obs-studio-node";
@@ -23,14 +23,14 @@ const DIR = "vendor/obs-studio-node";
 /**
  * OBS plugins (and the libraries only they load) that src/engine never uses. Studio uses scenes, display/window/game
  * capture, WASAPI audio, DirectShow devices, browser, image, colour and media sources, the colour and noise suppression
- * filters, the cut transition, x264/NVENC/AMF/QSV encoders, RTMP and NDI sources (obs-ndi, which only loads when the
- * streamer has NDI's own runtime installed: nothing of NDI's ships with us). These ones pull in WebRTC, gRPC, BoringSSL,
+ * filters, the cut transition, x264/NVENC/AMF/QSV encoders and RTMP. These ones pull in WebRTC, gRPC, BoringSSL, NDI,
  * VST and more, with license terms we don't want to take on for features we don't ship.
  */
 export const UNUSED = [
   "obs-plugins/64bit/mediasoup-connector.dll",
   "obs-plugins/64bit/obs-vst.dll",
   "obs-plugins/64bit/win-streamlabs-vst.exe",
+  "obs-plugins/64bit/obs-ndi.dll",
   "obs-plugins/64bit/motion-transition.dll",
   "obs-plugins/64bit/win-openvr.dll",
   "openvr_api.dll",
@@ -46,6 +46,7 @@ export const UNUSED = [
   "obs-plugins/64bit/coreaudio-encoder.dll",
   "data/obs-plugins/mediasoup-connector",
   "data/obs-plugins/obs-vst",
+  "data/obs-plugins/obs-ndi",
   "data/obs-plugins/motion-transition",
   "data/obs-plugins/win-openvr",
   "data/obs-plugins/win-spout",
