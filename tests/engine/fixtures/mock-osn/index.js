@@ -102,13 +102,22 @@ const PROPS = {
 };
 function propertiesOf(o) {
   const list = (PROPS[o.id]?.() ?? []).filter((p) => !p.visibleWhen || p.visibleWhen(o.settings));
-  const at = (i) => list[i] && {
-    ...list[i], value: o.settings[list[i].name], enabled: true, visible: true,
-    is_last: () => i === list.length - 1, next: () => at(i + 1),
-    modified: () => (log.push(["modified", o.name, list[i].name]), true),
-    buttonClicked: () => log.push(["button", o.name, list[i].name]),
-  };
+  // As the real one: made on a Properties object, at a number. next() hands out one whose list nothing holds, and reading
+  // that crashed the engine: never to be used.
+  class Prop {
+    constructor(props, i) {
+      if (!list[i]) return;
+      Object.assign(this, list[i], { value: o.settings[list[i].name], enabled: true, visible: true });
+      this.modified = () => (log.push(["modified", o.name, list[i].name]), true);
+      this.buttonClicked = () => log.push(["button", o.name, list[i].name]);
+    }
+    next() {
+      throw new Error("next() isn't safe");
+    }
+  }
+  const at = (i) => (list[i] ? new Prop(null, i) : undefined);
   return {
+    count: () => list.length,
     first: () => at(0),
     get: (n) => at(list.findIndex((p) => p.name === n)) ?? (PROPS[o.id] ? undefined : { details: { items: [{ name: `${o.id} first`, value: `${o.id}:${n}:1` }, { name: "none", value: "" }] } }),
   };
