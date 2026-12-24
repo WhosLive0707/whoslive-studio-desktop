@@ -281,7 +281,7 @@ app.whenReady().then(async () => {
       if (!text || !tint || !fade) return fail(`OBS's lists: text ${text}, color correction ${tint}, fade ${fade}`);
       for (const re of [/^compressor_filter/, /^noise_gate_filter/, /^crop_filter/, /^luma_key_filter/, /^sharpness_filter/, /^scroll_filter/]) if (!pick(cat.filters, re)) return fail(`OBS's filters are missing ${re}`);
       for (const re of [/^slide_transition/, /^swipe_transition/, /^obs_stinger_transition/, /^wipe_transition/]) if (!pick(cat.transitions, re)) return fail(`OBS's transitions are missing ${re}`);
-      // Every one's settings, over and over: reading them once crashed the engine about one time in ten (obsKit.js withProp).
+      // Every one's settings, over and over: reading them used to crash the engine on some machines (host.js obsTarget).
       for (let i = 0; i < 40; i++) await client.call("obsProps", { type: "source", obsId: text, settings: {} });
       for (const [type, list] of [["source", cat.sources], ["filter", cat.filters], ["transition", cat.transitions]])
         for (const x of list) for (let i = 0; i < 5; i++) await client.call("obsProps", { type, obsId: x.id, settings: {} });
