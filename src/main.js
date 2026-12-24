@@ -27,6 +27,7 @@ import { chromeIdentity, cleanStudioUrl, isBlank, MENU_ACTIONS, openTarget, orig
 import { UpdateBanner } from "./updateBanner.js";
 import { AppUpdates } from "./updates.js";
 import { createAppLog } from "./appLog.js";
+import { createHotkeys } from "./hotkeys.js";
 
 const DIST = __dirname;
 const ICON = path.join(DIST, "icon.png");
@@ -145,6 +146,12 @@ function dropShortcuts(wc) {
     shortcuts.delete(a);
   }
 }
+/** Studio's hotkeys while another app is in front (hotkeys.js); the talk key above keeps its own way in. */
+const hotkeys = createHotkeys({
+  shortcut: globalShortcut,
+  focused: () => BrowserWindow.getFocusedWindow() !== null,
+  busy: (a) => [...shortcuts.keys()].some((k) => electronAccel(k) === a),
+});
 const menuItems = new Map();
 if (!app.requestSingleInstanceLock()) app.quit();
 app.on("second-instance", (_e, argv) => {
@@ -406,6 +413,7 @@ function setUpBridge() {
     shortcuts.delete(accel);
     return true;
   });
+  ipcMain.handle("hotkeys:set", (e, keys) => hotkeys.set(sender(e), keys));
   ipcMain.handle("desktop:memory", (e) => (sender(e), memoryReport()));
   ipcMain.handle("obs:list", (e) => (sender(e), obs.collections()));
   ipcMain.handle("obs:read", async (e, file2) => {
@@ -561,12 +569,14 @@ function watch(wc) {
   wc.on("destroyed", () => {
     sources.closeAllFor(wc);
     dropShortcuts(wc);
+    hotkeys.drop(wc);
     if (menuItems.delete(wc)) buildMenu();
   });
   wc.on("did-start-navigation", (d) => {
     if (!d.isMainFrame || d.isSameDocument) return;
     sources.closeAllFor(wc);
     dropShortcuts(wc);
+    hotkeys.drop(wc);
     if (menuItems.delete(wc)) buildMenu();
   });
 }
@@ -887,6 +897,8 @@ app.on("before-quit", (e) => {
   engineDown = true;
   void engineGone().finally(() => app.quit());
 });
+// One window losing focus as another of the app's gets it comes as two events: look once both have.
+for (const name of ["browser-window-focus", "browser-window-blur"]) app.on(name, () => setTimeout(() => hotkeys.sync(), 0));
 app.on("will-quit", () => {
   globalShortcut.unregisterAll();
   void engine?.stop();

@@ -8,6 +8,10 @@ if (hello?.trusted) {
   });
   const shortcutFns = new Map();
   ipcRenderer.on("shortcut:press", (_e, accel) => shortcutFns.get(accel)?.());
+  const hotkeyFns = new Set();
+  ipcRenderer.on("hotkeys:press", (_e, id) => {
+    for (const f of hotkeyFns) f(id);
+  });
   let menuFn = null;
   const engineFns = new Set();
   ipcRenderer.on("engine:event", (_e, name, data) => {
@@ -183,6 +187,16 @@ if (hello?.trusted) {
           }
         }
       : null,
+    /** Studio's hotkeys while another app is in front: set({ id, code, alt, ctrl, shift, meta }[]) replaces them all and
+     *  answers { refused: ids }; on(fn) gets the id of the one pressed. Never pressed while Studio itself is in front. */
+    hotkeys: {
+      set: (keys) => ipcRenderer.invoke("hotkeys:set", keys),
+      on: (fn) => {
+        if (typeof fn !== "function") return () => void 0;
+        hotkeyFns.add(fn);
+        return () => void hotkeyFns.delete(fn);
+      }
+    },
     /** Global shortcuts (the agent's talk key while a game has focus). register resolves false when the key is
      *  taken by another app or isn't one Electron knows. */
     shortcuts: {
