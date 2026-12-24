@@ -16,7 +16,7 @@
 // Exit code 0 is a pass. Never points at a real relay or platform.
 import { app, BrowserWindow, desktopCapturer } from "electron";
 import { execFileSync } from "node:child_process";
-import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { WebSocketServer } from "ws";
@@ -268,18 +268,53 @@ app.whenReady().then(async () => {
       step("round layer: OBS cut the picture to a circle");
     }
 
-    /** The vertical picture on its own canvas next to the main one, for a few seconds: how hard OBS works with both up. */
+    /** Test only: both pictures live for 12 s after each step, with what each relay got; OBS's own log when one got nothing. */
+    let obsLogAt = 0;
+    const obsLog = () => {
+      const find = (d) => readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? find(path.join(d, e.name)) : /\.txt$/.test(e.name) && /logs/.test(d) ? [path.join(d, e.name)] : []));
+      try {
+        const text = find(path.join(app.getPath("userData"), "engine")).map((f) => readFileSync(f, "utf8")).join("\n");
+        const part = text.slice(obsLogAt);
+        obsLogAt = text.length;
+        return part;
+      } catch (e) {
+        return String(e);
+      }
+    };
     const bothUp = async (when) => {
+      obsLog();
+      const servers = [];
+      const listen = async () => {
+        const g = { bytes: 0 };
+        const w = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+        await new Promise((r) => w.on("listening", r));
+        w.on("connection", (ws) => {
+          ws.send(JSON.stringify({ type: "ready", sid: "smoke-try", dests: ["Local"], dry: false }));
+          ws.on("message", (d, bin) => void (bin && (g.bytes += d.length)));
+        });
+        servers.push(w);
+        return { g, url: `ws://127.0.0.1:${w.address().port}/ingest?t=smoke-try` };
+      };
       await client.call("setVerticalScene", {
         canvas: { width: 1080, height: 1920, fps: 30 },
         sources: [{ id: "wl-program-blur", kind: "program-blur" }, { id: "wl-program", kind: "program" }],
         layers: [{ id: "V-bg", source: "wl-program-blur", x: 0, y: 0, w: 1080, h: 1920, fit: "cover" }, { id: "V-main", source: "wl-program", x: 0, y: 656, w: 1080, h: 608, fit: "contain" }],
       });
-      await new Promise((r) => setTimeout(r, 4000));
-      step(`both pictures up, ${when}: ${load()}`);
-      await client.call("setVerticalScene", { off: true });
       await new Promise((r) => setTimeout(r, 1500));
-      step(`only the main one again: ${load()}`);
+      const a = await listen(), b = await listen(), from = events.length;
+      await client.call("startStream", { url: a.url, kbps: 3000, prefer: "obs_x264" });
+      await client.call("startStream", { url: b.url, kbps: 3000, prefer: "obs_x264", canvas: "vertical" });
+      await new Promise((r) => setTimeout(r, 12_000));
+      const said = events.slice(from).filter((e) => e.event === "output" || e.event === "closed").map((e) => `${e.data?.canvas ?? "main"} ${e.event} ${e.data?.signal ?? e.data?.reason ?? ""} ${e.data?.code ?? ""}`);
+      step(`TRY ${when}: main ${a.g.bytes}, vertical ${b.g.bytes}; ${load()}; ${said.join(" | ")}`);
+      const text = obsLog();
+      if (!a.g.bytes || !b.g.bytes) for (const l of text.split(/\r?\n/).slice(-90)) console.log(`obs| ${l.slice(0, 220)}`);
+      await client.call("stopStream", { canvas: "vertical" }).catch(() => undefined);
+      await client.call("stopStream").catch(() => undefined);
+      await new Promise((r) => setTimeout(r, 5000));
+      await client.call("setVerticalScene", { off: true });
+      for (const w of servers) w.close();
+      await new Promise((r) => setTimeout(r, 1000));
     };
     await bothUp("before anything of OBS's");
 
@@ -291,6 +326,7 @@ app.whenReady().then(async () => {
       const cat = await client.call("obsCatalog");
       const names = (xs) => xs.map((x) => x.id).join(", ");
       step(`OBS has ${cat.sources.length} more sources (${names(cat.sources)}); ${cat.filters.length} filters (${names(cat.filters)}); ${cat.transitions.length} transitions (${names(cat.transitions)})`);
+      await bothUp("after the catalog");
       const pick = (xs, re) => xs.find((x) => re.test(x.id))?.id;
       const text = pick(cat.sources, /^text_gdiplus/), tint = pick(cat.filters, /^color_filter/), fade = pick(cat.transitions, /^fade_transition/);
       if (!text || !tint || !fade) return fail(`OBS's lists: text ${text}, color correction ${tint}, fade ${fade}`);
@@ -298,6 +334,7 @@ app.whenReady().then(async () => {
       for (const re of [/^slide_transition/, /^swipe_transition/, /^obs_stinger_transition/, /^wipe_transition/]) if (!pick(cat.transitions, re)) return fail(`OBS's transitions are missing ${re}`);
       const about = await client.call("obsProps", { type: "source", obsId: text, settings: {} });
       if (!about.props.some((p) => p.name === "text")) return fail(`the text source's settings: ${JSON.stringify(about.props.map((p) => p.name))}`);
+      await bothUp("after the text settings");
       const lists = await client.call("devices", { only: ["ndi", "games", "windows"] });
       step(`lists on their own: ${lists.games?.length} games, ${lists.windows?.length} windows, NDI ${lists.ndi ? `${lists.ndi.length} sources` : "runtime not installed"}`);
       if (!Array.isArray(lists.games) || !Array.isArray(lists.windows) || lists.cameras) return fail(`lists on their own: ${Object.keys(lists).join(", ")}`);
@@ -322,6 +359,7 @@ app.whenReady().then(async () => {
       const plain = await canvasAt(144, 27);
       const words = (await client.post("describe", {})).main?.find((x) => x.layer === "L-words");
       if (!(words?.size?.[0] > 0)) return fail(`OBS's text source has no picture: ${JSON.stringify(words)}`);
+      await bothUp("with the text source up");
       await client.call("setScene", scene(gray));
       await sleep(1000);
       const grayed = await canvasAt(144, 27);
