@@ -11,6 +11,8 @@
 // Clip: a recording across a stream and a clip of it, each checked with ffprobe as an H.264 + AAC MP4 showing the
 // scene, then deleted. The built-in bridge (used when ffmpeg.exe can't run): a stream with OBS publishing to the app
 // itself, checked the same way.
+// Everything else OBS has: its lists of sources, filters and transitions, its text source, a filter changing the picture,
+// and scene switches with its fade, each checked in a screenshot of the canvas.
 // Exit code 0 is a pass. Never points at a real relay or platform.
 import { app, BrowserWindow, desktopCapturer } from "electron";
 import { execFileSync } from "node:child_process";
@@ -48,6 +50,11 @@ app.whenReady().then(async () => {
     const win = new BrowserWindow({ width: 1280, height: 800, show: true });
     await win.loadURL("about:blank");
     const events = [];
+    /** How hard OBS is working right now, from its last numbers. */
+    const load = () => {
+      const d = events.filter((e) => e.event === "stats").at(-1)?.data;
+      return d ? `${d.cpu}% cpu, ${d.fps} fps, ${d.renderMs} ms a frame, ${d.laggedFrames} late` : "unknown";
+    };
     const engineErrors = [];
     const startup = [];
     const client = new EngineClient({
@@ -261,6 +268,85 @@ app.whenReady().then(async () => {
       step("round layer: OBS cut the picture to a circle");
     }
 
+    // Everything OBS has (obsKit.js) on the real engine: the lists, one source's settings, a source and filters Studio
+    // has no kind for, a changed setting showing at once, and a scene switch with OBS's own fade.
+    {
+      const before = engineErrors.length;
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const cat = await client.call("obsCatalog");
+      const names = (xs) => xs.map((x) => x.id).join(", ");
+      step(`OBS has ${cat.sources.length} more sources (${names(cat.sources)}); ${cat.filters.length} filters (${names(cat.filters)}); ${cat.transitions.length} transitions (${names(cat.transitions)})`);
+      const pick = (xs, re) => xs.find((x) => re.test(x.id))?.id;
+      const text = pick(cat.sources, /^text_gdiplus/), tint = pick(cat.filters, /^color_filter/), fade = pick(cat.transitions, /^fade_transition/);
+      if (!text || !tint || !fade) return fail(`OBS's lists: text ${text}, color correction ${tint}, fade ${fade}`);
+      for (const re of [/^compressor_filter/, /^noise_gate_filter/, /^crop_filter/, /^luma_key_filter/, /^sharpness_filter/, /^scroll_filter/]) if (!pick(cat.filters, re)) return fail(`OBS's filters are missing ${re}`);
+      for (const re of [/^slide_transition/, /^swipe_transition/, /^obs_stinger_transition/, /^wipe_transition/]) if (!pick(cat.transitions, re)) return fail(`OBS's transitions are missing ${re}`);
+      // Every one's settings, over and over: reading them used to crash the engine on some machines (host.js obsTarget).
+      for (let i = 0; i < 40; i++) await client.call("obsProps", { type: "source", obsId: text, settings: {} });
+      for (const [type, list] of [["source", cat.sources], ["filter", cat.filters], ["transition", cat.transitions]])
+        for (const x of list) for (let i = 0; i < 5; i++) await client.call("obsProps", { type, obsId: x.id, settings: {} });
+      step("the settings of all of them, read again and again");
+      const about = await client.call("obsProps", { type: "source", obsId: text, settings: {} });
+      if (!about.props.some((p) => p.name === "text")) return fail(`the text source's settings: ${JSON.stringify(about.props.map((p) => p.name))}`);
+      const lists = await client.call("devices", { only: ["ndi", "games", "windows"] });
+      step(`lists on their own: ${lists.games?.length} games, ${lists.windows?.length} windows, NDI ${lists.ndi ? `${lists.ndi.length} sources` : "runtime not installed"}`);
+      if (!Array.isArray(lists.games) || !Array.isArray(lists.windows) || lists.cameras) return fail(`lists on their own: ${Object.keys(lists).join(", ")}`);
+      const canvasAt = async (x, y) => {
+        const shot = (await client.post("describe", { shots: true })).shots?.main;
+        if (typeof shot !== "string" || shot.startsWith("failed")) return null;
+        const cpx = execFileSync(path.join(engineDir(), "ffmpeg.exe"), ["-v", "error", "-i", shot, "-vf", "scale=192:108", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+        rmSync(shot, { force: true });
+        return [...cpx.subarray((y * 192 + x) * 3, (y * 192 + x) * 3 + 3)];
+      };
+      const canvas = { width: 1920, height: 1080, fps: 30 };
+      const gray = [{ id: "f1", obsId: tint, on: true, settings: { saturation: -1 } }];
+      const scene = (filters, extra = {}) => ({
+        canvas,
+        sources: [...sources.map((x) => (x.id === "bg" ? { ...x, ...(filters ? { filters } : {}) } : x)), { id: "words", kind: "obs", obsId: text, settings: { text: "WhosLive" } }],
+        layers: [...layers.filter((l) => l.source !== "screen"), { id: "L-words", source: "words", x: 1200, y: 700, w: 600, h: 200, fit: "contain" }],
+        ...extra,
+      });
+      await client.call("setScene", scene(null));
+      await sleep(1500);
+      const plain = await canvasAt(144, 27);
+      const words = (await client.post("describe", {})).main?.find((x) => x.layer === "L-words");
+      if (!(words?.size?.[0] > 0)) return fail(`OBS's text source has no picture: ${JSON.stringify(words)}`);
+      await client.call("setScene", scene(gray));
+      await sleep(1000);
+      const grayed = await canvasAt(144, 27);
+      const isGray = (p) => p && Math.max(...p) - Math.min(...p) < 16;
+      step(`filters: the scene ${plain} plain, ${grayed} with color correction at no saturation`);
+      if (!plain || !near(plain, [0x18, 0xc2, 0xb4]) || !isGray(grayed)) return fail("OBS's color correction didn't change the picture");
+      await client.call("setScene", scene([{ ...gray[0], on: false }]));
+      await sleep(1000);
+      if (isGray(await canvasAt(144, 27))) return fail("a filter turned off still shows");
+      await client.call("setScene", scene([{ ...gray[0], settings: { saturation: 0 } }]));
+      const live = await client.call("obsProps", { source: "bg", filter: "f1", set: { saturation: -1 } });
+      await sleep(1000);
+      if (live.settings.saturation !== -1 || !isGray(await canvasAt(144, 27))) return fail(`a setting changed in the panel didn't show: ${JSON.stringify(live.settings)}`);
+      // The fade: from the teal scene to a red one, then back; the scene is itself again after it.
+      const red = { canvas, sources: [{ id: "red", kind: "color", color: "#e02020" }], layers: [{ id: "L-red", source: "red", x: 0, y: 0, w: 1920, h: 1080, fit: "fill" }], transition: { obsId: fade, ms: 600 } };
+      await client.call("setScene", red);
+      await sleep(1500);
+      const after = await canvasAt(144, 27);
+      if (!after || !near(after, [0xe0, 0x20, 0x20])) return fail(`after OBS's fade the scene is ${after}`);
+      // Again and again, some cut short by the next one: the way a streamer mashes scenes.
+      for (let i = 0; i < 20; i++) {
+        await client.call("setScene", { ...scene(null), transition: { obsId: fade, ms: 600 } });
+        await sleep(i % 2 ? 100 : 900);
+        await client.call("setScene", red);
+        await sleep(i % 2 ? 100 : 900);
+      }
+      await client.call("setScene", { canvas, sources, layers });
+      await sleep(1000);
+      const back = await canvasAt(144, 27);
+      if (!back || !near(back, [0x18, 0xc2, 0xb4])) return fail(`after the switches the scene is ${back}`);
+      const errs = engineErrors.slice(before);
+      if (errs.length) return fail(`everything OBS has: ${errs.join(" | ")}`);
+      step("everything OBS has: its lists, its text source, a filter on, off and changed live, and scene switches with its fade");
+      step(`load after them: ${load()}`);
+    }
+
     // The vertical picture on the engine's second canvas: the main picture (with its overlay) in the middle box,
     // the main picture blurred and dimmed behind it, streamed to its own relay link.
     await client.call("setVerticalScene", {
@@ -316,6 +402,7 @@ app.whenReady().then(async () => {
     // the minute mark (a vertical picture once went black after about a minute live) and past a parked-source sweep.
     const LONG_S = 90;
     const longFrom = events.length;
+    step(`load before both pictures go live: ${load()}`);
     const longErrs = engineErrors.length;
     Object.assign(got, { bytes: 0, chunks: [], ended: false });
     await client.call("startStream", { url: `ws://127.0.0.1:${wss.address().port}/ingest?t=smoke-both`, kbps: 3000, prefer: "obs_x264" });
@@ -454,6 +541,75 @@ app.whenReady().then(async () => {
       const errs = engineErrors.slice(before).filter((x) => /^(recording|clips):/.test(x));
       if (errs.length) return fail(`Record and Clip: ${errs.join(" | ")}`);
       step(CLIPS_ON ? "Record and Clip on the real engine: an MP4 recording and an MP4 clip, both H.264 + AAC" : "Record on the real engine: an MP4 recording, H.264 + AAC (Clip is off)");
+    }
+
+    // The replay buffer on its own encoder: on before a stream, saved while live, the relay's link cut mid-stream (what hung
+    // OBS when clips shared the stream's encoder), saved again after, then off, three times over.
+    {
+      const before = engineErrors.length;
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const check = (what, c) => {
+        if (!c?.file || !existsSync(c.file)) throw new Error(`${what}: no file (${JSON.stringify(c)})`);
+        const p = JSON.parse(execFileSync(path.join(engineDir(), "ffprobe.exe"), ["-v", "error", "-show_streams", "-show_format", "-of", "json", c.file]).toString());
+        const v = p.streams.find((s) => s.codec_type === "video"), a = p.streams.find((s) => s.codec_type === "audio");
+        step(`${what}: ${v?.codec_name} ${v?.width}x${v?.height}, ${a?.codec_name}, ${Number(p.format?.duration).toFixed(1)} s`);
+        if (v?.codec_name !== "h264" || v.width !== 1920 || a?.codec_name !== "aac" || !(Number(p.format?.duration) >= 2)) throw new Error(`${what}: not a 1080p H.264 + AAC clip`);
+        rmSync(c.file, { force: true });
+      };
+      for (let round = 1; round <= 3; round++) {
+        const on = await client.call("replay", { op: "start", seconds: 20 });
+        if (!on.on) return fail(`replay buffer: ${JSON.stringify(on)}`);
+        const cut = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+        await new Promise((r) => cut.on("listening", r));
+        cut.on("connection", (ws) => ws.send(JSON.stringify({ type: "ready", sid: `smoke-replay-${round}`, dests: ["Local"], dry: false })));
+        const from = events.length;
+        await client.call("startStream", { url: `ws://127.0.0.1:${cut.address().port}/ingest?t=smoke-replay`, kbps: 3000, prefer: "obs_x264" });
+        await sleep(5000);
+        check(`replay ${round}, live`, await client.call("saveClip"));
+        for (const c of cut.clients) c.terminate();
+        for (let i = 0; i < 100 && !events.slice(from).some((e) => e.event === "closed"); i++) await sleep(100);
+        if (!events.slice(from).some((e) => e.event === "closed")) return fail("replay buffer on, link cut: the stream never closed");
+        await sleep(3000);
+        check(`replay ${round}, after the link dropped`, await client.call("saveClip"));
+        const t = Date.now();
+        await client.call("replay", { op: "stop" });
+        step(`replay ${round}: off in ${Date.now() - t} ms`);
+        cut.close();
+      }
+      const errs = engineErrors.slice(before).filter((x) => /^clips:/.test(x));
+      if (errs.length) return fail(`replay buffer: ${errs.join(" | ")}`);
+      step("the replay buffer: saved live and after a dropped link, on and off three times, and OBS never hung");
+    }
+
+    // The virtual camera on and off, then a stream: it must leave nothing behind that slows OBS or keeps a stream from
+    // starting. This machine may refuse to register it (logged, not a failure).
+    {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const before = load();
+      let on = null;
+      try {
+        const vc = await client.call("virtualCamera", { op: "status" });
+        if (!vc.installed) await client.call("virtualCamera", { op: "install" });
+        on = await client.call("virtualCamera", { op: "start" });
+        await sleep(3000);
+        const during = load();
+        const off = await client.call("virtualCamera", { op: "stop" });
+        await sleep(3000);
+        step(`virtual camera: ${JSON.stringify({ before: vc, started: on, stopped: off })}; load before ${before}, during ${during}, after ${load()}`);
+      } catch (e) {
+        step(`virtual camera: couldn't be tried here (${e?.message ?? e})`);
+      }
+      if (on?.on) {
+        const from = events.length;
+        Object.assign(got, { bytes: 0, chunks: [], ended: false });
+        await client.call("startStream", { url: `ws://127.0.0.1:${wss.address().port}/ingest?t=smoke-vcam`, kbps: 3000, prefer: "obs_x264" });
+        await sleep(12_000);
+        const bytes = got.bytes;
+        await client.call("stopStream");
+        for (let i = 0; i < 80 && !events.slice(from).some((x) => x.event === "closed"); i++) await sleep(100);
+        if (bytes < 200_000) return fail(`a stream after the virtual camera: the relay got ${bytes} bytes in 12 s, load ${load()}`);
+        step(`a stream after the virtual camera: ${bytes} bytes in 12 s, load ${load()}`);
+      }
     }
 
     // The built-in bridge (rtmpBridge.js), what the app uses when ffmpeg.exe can't run on a PC (antivirus that blocks or

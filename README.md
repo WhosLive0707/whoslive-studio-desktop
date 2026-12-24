@@ -25,6 +25,9 @@ and `capture.restore` in `src/preload.js`.
 
 ## Talk key
 
+Studio's hotkeys (scenes, mute, record, clip, go live) go through `hotkeys.set` (`src/hotkeys.js`): the app holds them with
+the system only while another app is in front, so they work in a game and never take a key from typing in Studio.
+
 Studio registers the agent's talk key with the app (`shortcuts.register` in `src/preload.js`) so it works while a game
 has focus. A key another app already holds isn't taken from it, and a page's keys are let go when it reloads or closes.
 

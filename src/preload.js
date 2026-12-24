@@ -8,6 +8,10 @@ if (hello?.trusted) {
   });
   const shortcutFns = new Map();
   ipcRenderer.on("shortcut:press", (_e, accel) => shortcutFns.get(accel)?.());
+  const hotkeyFns = new Set();
+  ipcRenderer.on("hotkeys:press", (_e, id) => {
+    for (const f of hotkeyFns) f(id);
+  });
   let menuFn = null;
   const engineFns = new Set();
   ipcRenderer.on("engine:event", (_e, name, data) => {
@@ -89,6 +93,16 @@ if (hello?.trusted) {
             // Clip is off (engine/host.js CLIPS_ON): its replay buffer could freeze the engine when the stream's link dropped.
             clips: false,
             outputWindow: true,
+            // devices(["games"]): one list on its own, without looking at every camera and mic, so it's fine while live.
+            liveLists: true,
+            // engine.obs: every other source, filter and transition OBS or a plugin has, with settings Studio can draw;
+            // `filters` on any source and `transition` on a scene (docs/native-engine.md, "Everything OBS has").
+            obs: true,
+            virtualCamera: true,
+            // replay(): OBS's replay buffer on its own encoder, live or not; clip() saves it. Fires "clips" { ready, seconds }.
+            replay: true,
+            // "ndi" sources; devices().ndi is null when NDI's runtime isn't installed.
+            ndi: true,
             // restart(): a fresh engine without restarting the app (docs/native-engine.md, "Restart").
             restart: true,
           },
@@ -98,7 +112,28 @@ if (hello?.trusted) {
           /** A fresh engine (OBS and its host), as restarting the app would give. Studio sends its scene, sound and
            *  preview again afterwards, as after "crashed". */
           restart: () => engineCall("restart"),
-          devices: () => engineCall("devices"),
+          /** Everything there is to pick; only (capabilities.liveLists): just "games", "windows" or "ndi", fine while live. */
+          devices: (only) => engineCall("devices", Array.isArray(only) ? { only: only.map(String) } : undefined),
+          /** Everything else OBS has. Files and plugins only ever come from the app's own dialogs. */
+          obs: {
+            /** { sources, filters, transitions: [{ id, name, video, audio }], plugins: [{ id, ok, error? }] } */
+            catalog: () => engineCall("obsCatalog"),
+            /** { source, filter? } (a live one) or { type: "source" | "filter" | "transition", obsId, settings }, with
+             *  set: { name: value } or press: name. Answers { props, settings }. */
+            props: (o) => engineCall("obsProps", o),
+            /** The app's file dialog: { path } or null. o: { folder?, save?, filter? (OBS's), current? } */
+            pick: (o) => ipcRenderer.invoke("engine:pickPath", o),
+            plugins: {
+              list: () => ipcRenderer.invoke("engine:plugins"),
+              /** Turns one on (the app asks the streamer first) or off. The engine restarts to load it. */
+              set: (id, on) => ipcRenderer.invoke("engine:pluginSet", id, !!on),
+              openFolder: () => ipcRenderer.invoke("engine:pluginFolder"),
+            },
+          },
+          /** OBS's virtual camera. op: "status" | "install" | "start" | "stop". Answers { installed, on }. */
+          virtualCamera: (op = "status") => engineCall("virtualCamera", { op }),
+          /** The replay buffer. op: "status" | "start" (seconds: 10-120) | "stop". Answers { on, seconds }. */
+          replay: (op = "status", seconds) => engineCall("replay", { op, ...(seconds ? { seconds } : {}) }),
           setScene: (scene) => engineCall("setScene", scene),
           /** The vertical picture's scene on the engine's second canvas (null takes it away). */
           setVerticalScene: (scene) => engineCall("setVerticalScene", scene ?? { off: true }),
@@ -152,6 +187,16 @@ if (hello?.trusted) {
           }
         }
       : null,
+    /** Studio's hotkeys while another app is in front: set({ id, code, alt, ctrl, shift, meta }[]) replaces them all and
+     *  answers { refused: ids }; on(fn) gets the id of the one pressed. Never pressed while Studio itself is in front. */
+    hotkeys: {
+      set: (keys) => ipcRenderer.invoke("hotkeys:set", keys),
+      on: (fn) => {
+        if (typeof fn !== "function") return () => void 0;
+        hotkeyFns.add(fn);
+        return () => void hotkeyFns.delete(fn);
+      }
+    },
     /** Global shortcuts (the agent's talk key while a game has focus). register resolves false when the key is
      *  taken by another app or isn't one Electron knows. */
     shortcuts: {

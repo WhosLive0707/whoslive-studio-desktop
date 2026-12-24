@@ -37,11 +37,13 @@ export function recordingsDir() {
 
 /** Calls Studio may make, and how long each may take (a stream start waits for the relay; a recording's stop waits for
  *  OBS to finish the file). */
-const CALLS = { init: 60_000, restart: 75_000, devices: 20_000, setScene: 10_000, setVerticalScene: 10_000, setAudio: 5_000, preview: 5_000, outputWindow: 5_000, startStream: 60_000, stopStream: 10_000, reconnectStream: 60_000, startRecording: 15_000, stopRecording: 30_000, saveClip: 20_000, setOverlayPace: 5_000 };
+const CALLS = { init: 60_000, restart: 75_000, devices: 20_000, obsCatalog: 10_000, obsProps: 15_000, virtualCamera: 60_000, replay: 15_000, addPicked: 5_000, setScene: 10_000, setVerticalScene: 10_000, setAudio: 5_000, preview: 5_000, outputWindow: 5_000, startStream: 60_000, stopStream: 10_000, reconnectStream: 60_000, startRecording: 15_000, stopRecording: 30_000, saveClip: 20_000, setOverlayPace: 5_000 };
 
 export class EngineClient {
-  constructor({ version, log = () => void 0, onLive = () => void 0, onPreview = () => void 0, onStartup = () => void 0 }) {
+  constructor({ version, log = () => void 0, onLive = () => void 0, onPreview = () => void 0, onStartup = () => void 0, extras = () => ({}) }) {
     this.version = version;
+    /** What the app itself adds to the engine's start: the streamer's plugins and the files they picked (obsExtras.js). */
+    this.extras = extras;
     this.log = log;
     this.onLive = onLive;
     this.onPreview = onPreview;
@@ -224,14 +226,15 @@ export class EngineClient {
       // Nothing is running: nothing to stop, and nothing to clip (never start OBS for these).
       if (type === "stopStream") return { ok: true };
       if (type === "stopRecording") return { state: "stopped", file: "", seconds: 0 };
-      if (type === "saveClip") throw new Error("Clips work while you're live.");
+      if (type === "saveClip") throw new Error("Turn on the replay buffer first.");
+      if (type === "replay" && args?.op !== "start") return { on: false, seconds: 0 };
       // The output window only shows the picture OBS already makes: never start OBS for it.
       if (type === "outputWindow") return { shown: false };
       await this.init();
     }
     // Studio's first device list, when the app already asked for it at launch (warm) and it's still fresh. If that
     // one failed, Studio's own call asks again.
-    if (type === "devices") {
+    if (type === "devices" && !args?.only) {
       const early = earlyDevices(this.early, Date.now());
       this.early = null;
       if (early) return early.catch(() => this.call("devices", args));
@@ -283,7 +286,7 @@ export class EngineClient {
 
   init() {
     if (!this.initDone) {
-      this.initDone = this.post("init", { dir: engineDir(), appData: path.join(app.getPath("userData"), "engine"), version: this.version, recordings: recordingsDir(), failedEncoders: [...this.failedEncoders], bridge: this.bridge }).then((r) => {
+      this.initDone = this.post("init", { dir: engineDir(), appData: path.join(app.getPath("userData"), "engine"), version: this.version, recordings: recordingsDir(), failedEncoders: [...this.failedEncoders], bridge: this.bridge, ...this.extras() }).then((r) => {
         if (r?.priority) this.priority = reportPriority(r.priority);
         this.replayPreview();
         return r;
