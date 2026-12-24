@@ -14,7 +14,7 @@ import { ALIGN, BOUNDS, itemTransform, levelToFactor, sameTransform, smoothFacto
 import { roundAspect, roundMaskPng } from "./maskImage.js";
 import { materializeSource, winMediaDir } from "./mediaFiles.js";
 import { diffScene, emptyDiff, planScene } from "./scene.js";
-import { CLIP_NAME, CLIP_SECONDS, CLIPS_ON, RECORDING_FORMAT, RECORDING_MUXER, RECORDING_NAME, recordingError, recordingKbps } from "./recording.js";
+import { CLIP_NAME, CLIP_SECONDS, CLIPS_ON, RECORDING_FORMAT, RECORDING_MUXER, RECORDING_NAME, recordingError, recordingKbps, replaySeconds } from "./recording.js";
 import { ffmpegUnusable, RelayLink } from "./relay.js";
 import { catalog, cleanSettings, describeProps, mayUseFilter, mayUseSource, OBS_ID, offered, pathKey, versionOf } from "./obsKit.js";
 import { loadError } from "./plugins.js";
@@ -73,7 +73,7 @@ const st = {
   rec: null, // Record: { out, encoder, info, startedAt, started, startPromise, stopped, stopping, stopPromise }
   recFailedEncoders: [], // encoders a recording failed on (kept apart from the stream's: a busy GPU can still stream)
   restoreCanvas: false, // a stream ended mid-recording: the canvas goes back to its own size when the recording ends
-  clip: null, // Clip, while the main picture is live: { rb, holder, out, running, saving }
+  clip: null, // Clip, while the main picture is live: { rb, holder, out, running, saving }; the replay buffer has { own, encoder, seconds } too
   filters: new Map(), // layer id -> opacity filter
   volmeters: new Map(), // studio id -> IVolmeter
   faders: new Map(), // studio id -> { fader, input }: how a source's volume is set (see setVolume)
@@ -420,6 +420,29 @@ function virtualCamera({ op } = {}) {
 const STINGER_MS = 20_000;
 
 /**
+ * What's on screen now as a scene of its own, showing the same sources (a camera opens once), each where it is. Item by
+ * item: obs-studio-node's own scene copy comes back without the scene's methods.
+ */
+let copies = 0;
+function copyOfScene() {
+  const old = st.osn.SceneFactory.create(`wl-program-before-${++copies}`);
+  for (const from of st.scene.getItems()) {
+    const input = from.source;
+    // The vertical picture and the preview's selection boxes live in the scene too, for their own canvas: not in the copy.
+    if (!input || ["wl-vertical", "wl-selection-box", "wl-vertical-selection-box"].includes(input.name) || !from.visible) continue;
+    const to = old.add(input);
+    try {
+      to.video = st.ctx;
+    } catch {
+      /* one canvas only */
+    }
+    for (const k of ["alignment", "boundsType", "bounds", "boundsAlignment", "cropToBounds", "scale", "position", "crop"]) to[k] = from[k];
+    to.visible = true;
+  }
+  return old;
+}
+
+/**
  * A scene switch with one of OBS's transitions. Studio's scene stays the one OBS scene it always was: what's on screen
  * now is copied into a second one, the switch is made underneath, and the transition runs from the copy to the scene.
  * Returns what starts it (once the new layers are in), or null for a plain cut.
@@ -432,13 +455,7 @@ function startTransition(t) {
   endTransition();
   let old = null, tr = null;
   try {
-    // ESceneDupType.Refs: the same sources, not new ones (a camera opens once).
-    old = st.scene.duplicate("wl-program-before", 0);
-    for (const it of old.getItems()) {
-      // The vertical picture and the preview's selection box live in the scene too, on their own canvas: not in the copy.
-      if (["wl-vertical", "wl-selection-box", "wl-vertical-selection-box"].includes(it.source?.name)) it.remove();
-      else it.video = st.ctx;
-    }
+    old = copyOfScene();
     tr = osn.TransitionFactory.create(obsId, `wl-switch-${Date.now()}`, cleanSettings(t.settings, pathAllowed));
     tr.set(old);
   } catch (e) {
@@ -546,6 +563,7 @@ function initError(code) {
 
 async function shutdown() {
   // A recording is finished first, so its file is complete (the app gives the engine a few seconds to exit).
+  if (st.clip?.own) await Promise.race([stopReplay(), new Promise((r) => setTimeout(r, 3000))]);
   if (st.rec) await Promise.race([stopRecording().catch(() => undefined), new Promise((r) => setTimeout(r, 3000))]);
   for (const t of st.timers) clearInterval(t);
   st.timers = [];
@@ -881,7 +899,7 @@ function setScene(scene) {
   if (canvasChanged) {
     // A live stream keeps the picture it started with (the platforms need one resolution); so does a recording (one
     // size per file). The new size applies on the next scene once both are done.
-    if (st.outs.has("main") || (st.rec && st.plan)) next.canvas = st.plan?.canvas ?? next.canvas;
+    if (st.outs.has("main") || (keepsCanvas() && st.plan)) next.canvas = st.plan?.canvas ?? next.canvas;
     else setCanvas(next.canvas);
   }
   const go = startTransition(scene?.transition);
@@ -1861,7 +1879,7 @@ async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, 
   // The stream's own size (a 1440p canvas can stream 1080p); OBS scales it on the GPU. Not while recording: the
   // recording's picture can't change size mid-file (OBS too keeps one output size while anything records), so the
   // stream goes out at the size the recording has.
-  const keepSize = canvas === "main" && !!st.rec;
+  const keepSize = canvas === "main" && keepsCanvas();
   if (!keepSize && width && height && (width !== cv.width || height !== cv.height)) setCanvasOf(ctx, cv, { width, height });
   const size = keepSize ? (st.mainOut ?? cv) : { width: width ?? cv.width, height: height ?? cv.height };
   const link = new RelayLink({ ffmpeg: path.join(st.dir, "ffmpeg.exe"), url, kbps, bridge: st.bridge, log, busy: (on) => emit(on ? "busy" : "idle", on ? { why: "bridge" } : {}) });
@@ -1876,7 +1894,7 @@ async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, 
     if (st.outs.get(canvas) === out) {
       st.outs.delete(canvas);
       // Back to the canvas's own size (a stream may have been scaled down); with a recording running, once it ends.
-      if (plan && canvas === "main" && st.rec) st.restoreCanvas = true;
+      if (plan && canvas === "main" && keepsCanvas()) st.restoreCanvas = true;
       else if (plan) {
         if (canvas === "main") st.restoreCanvas = false;
         setCanvasOf(ctx, plan.canvas);
@@ -2274,11 +2292,16 @@ function dropRecording(rec, force) {
   } catch {
     /* gone */
   }
-  // A stream that ended mid-recording left the canvas at the stream's size: back to its own size now.
-  if (st.restoreCanvas && !st.rec && !st.outs.has("main")) {
-    st.restoreCanvas = false;
-    if (st.plan) setCanvas(st.plan.canvas);
-  }
+  restoreCanvas();
+}
+
+/** A recording or a replay buffer is encoding the picture: its size can't change under it. */
+const keepsCanvas = () => !!st.rec || !!st.clip?.own;
+/** A stream that ended mid-recording left the canvas at the stream's size: back to its own size once nothing needs it. */
+function restoreCanvas() {
+  if (!st.restoreCanvas || keepsCanvas() || st.outs.has("main")) return;
+  st.restoreCanvas = false;
+  if (st.plan) setCanvas(st.plan.canvas);
 }
 
 /**
@@ -2343,13 +2366,14 @@ function onClipSignal(clip, sig) {
   const s = sig?.signal;
   if (s === "start") {
     clip.running = true;
-    if (st.clip === clip) emit("clips", { ready: true, seconds: CLIP_SECONDS });
+    clip.started?.(null);
+    if (st.clip === clip) emit("clips", { ready: true, seconds: clip.seconds ?? CLIP_SECONDS, ...(clip.own ? { replay: true } : {}) });
     return;
   }
   if (s === "wrote") {
     const w = clip.saving;
     clip.saving = null;
-    w?.resolve({ ok: true, file: lastFileOf(clip.rb), seconds: CLIP_SECONDS });
+    w?.resolve({ ok: true, file: lastFileOf(clip.rb), seconds: clip.seconds ?? CLIP_SECONDS });
     return;
   }
   if (s === "writing_error") {
@@ -2361,6 +2385,15 @@ function onClipSignal(clip, sig) {
   if (s === "stop") {
     clip.running = false;
     if (Number(sig?.code ?? 0) !== 0) log("clips", "error", `replay buffer stopped (${sig.code}) ${sig.error ?? ""}`);
+    if (clip.own) {
+      // The encoder failed (a busy GPU): the next one uses the next encoder, as Record does.
+      if ([-8, -65].includes(Number(sig?.code)) && !st.recFailedEncoders.includes(clip.info.id)) st.recFailedEncoders.push(clip.info.id);
+      if (clip.started) clip.started(new Error("The replay buffer couldn't start on this PC."));
+      // OBS stopped it on its own (a full disk, a failed encoder): the same way out.
+      else if (!clip.stopPromise) void stopReplay();
+      clip.stopped?.();
+      return;
+    }
     const w = clip.saving;
     clip.saving = null;
     w?.reject(new Error("The clip couldn't be saved."));
@@ -2368,10 +2401,126 @@ function onClipSignal(clip, sig) {
   }
 }
 
+/**
+ * The replay buffer, as in OBS: turned on and off by the streamer, live or not, on an encoder of its own (like Record).
+ * What broke Clip was sharing the stream's encoder: taking the buffer down while the stream's output was still
+ * stopping hung OBS. This one shares nothing with a stream, a stream ending never touches it, and OBS's objects are only
+ * let go after OBS says the buffer has stopped (never while it's running, and never at all if OBS doesn't answer).
+ */
+function replay({ op, seconds } = {}) {
+  if (op === "stop") return stopReplay();
+  if (op !== "start") return replayStatus();
+  const cur = st.clip;
+  if (cur?.own) return cur.startPromise ?? replayStatus();
+  if (cur) throw new Error("Clips are already on.");
+  if (!st.plan) throw new Error("There's nothing to replay yet.");
+  const osn = st.osn;
+  const dir = recordingsDir();
+  const enc = pickEncoder(osn.VideoEncoderFactory.types(), { failed: [...st.failedEncoders, ...st.recFailedEncoders] });
+  if (!enc) throw new Error("No video encoder is available on this PC.");
+  ensureAudioTrack();
+  const cv = st.plan.canvas;
+  const kbps = recordingKbps({ width: st.mainOut?.width ?? cv.width, height: st.mainOut?.height ?? cv.height, fps: cv.fps });
+  const encoder = osn.VideoEncoderFactory.create(enc.id, `wl-replay-video-${Date.now()}`, encoderSettings(enc.id, { kbps }));
+  if (encoder.lastError) {
+    const why = encoder.lastError;
+    try {
+      encoder.release();
+    } catch {
+      /* gone */
+    }
+    throw new Error(why);
+  }
+  const holder = osn.AdvancedRecordingFactory.create();
+  holder.path = dir;
+  holder.format = RECORDING_FORMAT;
+  holder.video = st.ctx;
+  holder.mixer = 1;
+  holder.useStreamEncoders = false;
+  holder.videoEncoder = encoder;
+  const rb = osn.AdvancedReplayBufferFactory.create();
+  rb.path = dir;
+  rb.format = RECORDING_FORMAT;
+  rb.fileFormat = CLIP_NAME;
+  rb.prefix = "";
+  rb.suffix = "";
+  rb.overwrite = false;
+  rb.noSpace = false;
+  rb.video = st.ctx;
+  rb.duration = replaySeconds(seconds);
+  rb.mixer = 1;
+  rb.usesStream = false;
+  rb.recording = holder;
+  const clip = { rb, holder, encoder, own: true, seconds: rb.duration, info: encoderInfo(enc.id), out: null, running: false, saving: null, started: null, stopped: null, stopPromise: null, startPromise: null };
+  st.clip = clip;
+  clip.startPromise = new Promise((resolve, reject) => {
+    const t = setTimeout(() => clip.started?.(new Error("The replay buffer didn't start. Try again.")), 10_000);
+    clip.started = (err) => {
+      clearTimeout(t);
+      clip.started = clip.startPromise = null;
+      if (!err) return resolve(replayStatus());
+      reject(err);
+      if (st.clip === clip) void stopReplay();
+    };
+  });
+  const starting = clip.startPromise;
+  rb.signalHandler = (sig) => onClipSignal(clip, sig);
+  try {
+    rb.start();
+  } catch (e) {
+    clip.started?.(e instanceof Error ? e : new Error(String(e)));
+  }
+  return starting;
+}
+
+const replayStatus = () => ({ on: !!st.clip?.own && st.clip.running, seconds: st.clip?.own ? st.clip.seconds : 0 });
+
+/** Turns the replay buffer off. Resolves once OBS has stopped it (or hasn't answered in 10 s). */
+function stopReplay() {
+  const clip = st.clip;
+  if (!clip?.own) return Promise.resolve(replayStatus());
+  if (clip.stopPromise) return clip.stopPromise;
+  clip.stopPromise = new Promise((resolve) => {
+    let done = false;
+    const end = (answered) => {
+      if (done) return;
+      done = true;
+      clearTimeout(t);
+      if (st.clip === clip) st.clip = null;
+      const w = clip.saving;
+      clip.saving = null;
+      w?.reject(new Error("The replay buffer was turned off."));
+      if (answered) {
+        // On the next turn: OBS is still inside its own signal here.
+        setImmediate(() => {
+          for (const f of [() => st.osn.AdvancedReplayBufferFactory.destroy(clip.rb), () => st.osn.AdvancedRecordingFactory.destroy(clip.holder), () => clip.encoder.release()]) {
+            try {
+              f();
+            } catch {
+              /* gone */
+            }
+          }
+        });
+      } else log("clips", "error", "OBS didn't say the replay buffer stopped: left as it is");
+      emit("clips", { ready: false });
+      restoreCanvas();
+      resolve(replayStatus());
+    };
+    const t = setTimeout(() => end(false), 10_000);
+    clip.stopped = () => end(true);
+    try {
+      clip.rb.stop();
+    } catch {
+      end(true);
+    }
+  });
+  return clip.stopPromise;
+}
+
 /** Save the last CLIP_SECONDS: resolves with { ok, file, seconds } once the file is written. */
 function saveClip() {
   const clip = st.clip;
-  if (!clip || !clip.running) throw new Error("Clips work while you're live.");
+  if (!clip || !clip.running) throw new Error("Turn on the replay buffer first.");
   if (clip.saving) return clip.saving.promise;
   let resolve;
   let reject;
@@ -2384,7 +2533,7 @@ function saveClip() {
   const before = lastFileOf(clip.rb);
   const poll = setInterval(() => {
     const file = lastFileOf(clip.rb);
-    if (file && file !== before && existsSync(file)) clip.saving?.resolve({ ok: true, file, seconds: CLIP_SECONDS });
+    if (file && file !== before && existsSync(file)) clip.saving?.resolve({ ok: true, file, seconds: clip.seconds ?? CLIP_SECONDS });
   }, 1000);
   const t = setTimeout(() => {
     clearInterval(poll);
@@ -2450,7 +2599,7 @@ function stopClips(why = "The clip couldn't be saved.") {
  */
 function syncProcessPriority(osn) {
   if (typeof osn.NodeObs.SetProcessPriority !== "function") return;
-  const want = processPriorityFor({ streaming: st.outs.size > 0, recording: !!st.rec });
+  const want = processPriorityFor({ streaming: st.outs.size > 0, recording: keepsCanvas() });
   if (st.processAsked === want) return;
   st.processAsked = want;
   try {
@@ -2751,6 +2900,7 @@ const HANDLERS = {
   obsCatalog: need(obsCatalog),
   obsProps: need(obsProps),
   virtualCamera: need(virtualCamera),
+  replay: need(replay),
   addPicked,
   setScene: need(setScene),
   setVerticalScene: need(setVerticalScene),

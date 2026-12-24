@@ -37,7 +37,7 @@ export function recordingsDir() {
 
 /** Calls Studio may make, and how long each may take (a stream start waits for the relay; a recording's stop waits for
  *  OBS to finish the file). */
-const CALLS = { init: 60_000, restart: 75_000, devices: 20_000, obsCatalog: 10_000, obsProps: 15_000, virtualCamera: 60_000, addPicked: 5_000, setScene: 10_000, setVerticalScene: 10_000, setAudio: 5_000, preview: 5_000, outputWindow: 5_000, startStream: 60_000, stopStream: 10_000, reconnectStream: 60_000, startRecording: 15_000, stopRecording: 30_000, saveClip: 20_000, setOverlayPace: 5_000 };
+const CALLS = { init: 60_000, restart: 75_000, devices: 20_000, obsCatalog: 10_000, obsProps: 15_000, virtualCamera: 60_000, replay: 15_000, addPicked: 5_000, setScene: 10_000, setVerticalScene: 10_000, setAudio: 5_000, preview: 5_000, outputWindow: 5_000, startStream: 60_000, stopStream: 10_000, reconnectStream: 60_000, startRecording: 15_000, stopRecording: 30_000, saveClip: 20_000, setOverlayPace: 5_000 };
 
 export class EngineClient {
   constructor({ version, log = () => void 0, onLive = () => void 0, onPreview = () => void 0, onStartup = () => void 0, extras = () => ({}) }) {
@@ -226,7 +226,8 @@ export class EngineClient {
       // Nothing is running: nothing to stop, and nothing to clip (never start OBS for these).
       if (type === "stopStream") return { ok: true };
       if (type === "stopRecording") return { state: "stopped", file: "", seconds: 0 };
-      if (type === "saveClip") throw new Error("Clips work while you're live.");
+      if (type === "saveClip") throw new Error("Turn on the replay buffer first.");
+      if (type === "replay" && args?.op !== "start") return { on: false, seconds: 0 };
       // The output window only shows the picture OBS already makes: never start OBS for it.
       if (type === "outputWindow") return { shown: false };
       await this.init();

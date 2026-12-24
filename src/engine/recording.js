@@ -11,6 +11,8 @@ import path from "node:path";
 /** Clip is off (host.js says why); the smoke test reads this too. */
 export const CLIPS_ON = false;
 export const CLIP_SECONDS = 30;
+/** The replay buffer's length, as asked: 10 seconds to 2 minutes (it's kept in memory: about 220 MB for 2 minutes at 1080p60). */
+export const replaySeconds = (v) => Math.max(10, Math.min(120, Math.round(Number(v)) || CLIP_SECONDS));
 
 /** MP4: what every editor and platform takes. */
 export const RECORDING_FORMAT = "mp4";
