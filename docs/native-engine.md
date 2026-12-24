@@ -68,6 +68,7 @@ Studio (web page in the app)  --whosliveDesktop.engine-->  app main process (src
 | `setAudio({ [sourceId]: { volume, muted, monitor: "off"/"only"/"output", syncMs } })` | Mixer settings. |
 | `preview(rect, show)` | Shows OBS's preview over the tile. `rect` is in CSS pixels of the page. Hide it while menus or dialogs cover the tile. |
 | `preview(rect, show, "vertical")` | The vertical picture's own preview over Studio's 9:16 tile (`engine.verticalPreview`). It shows once `setVerticalScene` has made the vertical canvas, so Studio sends the vertical scene while that tile is open, not only while live. |
+| `preview(rect, show, canvas, { picture: true })` | `rect` is the picture itself, not a tile OBS fits the picture into (`capabilities.previewPicture`). OBS draws the picture exactly on `rect`, where Studio's own editing handles are, and the window takes 2 device pixels more at the sides (about as much above and below, in proportion to the canvas) for its selection box. Keep that much room around the rect. |
 | `stream.start({ url, kbps, audioKbps?, prefer?, width?, height? })` | `url` is the relay URL with a fresh token, minted as today. `prefer` is an encoder id. |
 | `stream.reconnect(url)` | After `closed`: a fresh token, the same as the browser path's reconnect. |
 | `stream.stop()` | Ends cleanly: the relay ends every platform, then `closed` with code 1000 arrives. |
@@ -97,10 +98,17 @@ Studio (web page in the app)  --whosliveDesktop.engine-->  app main process (src
     fit?: "contain" | "cover" | "fill",
     crop?: { left, top, right, bottom },           // fractions 0-0.95 of the source
     flipX?, flipY?, visible?, opacity?,
+    selected?,                                     // OBS's selection box goes round it, in the preview only
     sound?: SoundCfg                               // Scale to sound (scale-to-sound.logic); sound.from: a source id
-  }[]
+  }[],
+  selection?: { x, y, w, h }                       // the selected layer, when Studio draws it itself (see below)
 }
 ```
+
+**Selection.** The preview draws OBS's selection box and handles around the selected layer, in the preview only, never
+in the picture. A layer Studio draws itself (text, chat, alerts, widgets, anything on an overlay page) has no layer of
+its own in the scene, so send its frame as `selection` instead (canvas pixels, `capabilities.selectionFrame`). It is
+used only when no layer has `selected`. The same goes for `setVerticalScene`, in vertical canvas pixels.
 
 Studio draws its own layers (chat box, alerts, text, widgets, themes, the VTuber avatar, stickers and 3D effects) on
 an **overlay page**: a Studio route that renders only those layers on a transparent background, which the engine
@@ -219,6 +227,8 @@ engine.capabilities = {
   clips: false,          // Clip: off for now (see below)
   outputWindow: true,    // the vertical picture in its own window, for TikTok LIVE Studio (see below)
   restart: true,         // restart(): a fresh engine without restarting the app (see below)
+  selectionFrame: true,  // scene.selection: OBS's selection box on a layer Studio draws itself (see "Scene")
+  previewPicture: true,  // preview(rect, show, canvas, { picture: true }): OBS's picture exactly on rect
 }
 ```
 

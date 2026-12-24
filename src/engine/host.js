@@ -10,7 +10,7 @@ import { open as openFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { encoderFault, encoderInfo, encoderSettings, knownEncoderIds, pickEncoder, SILENT_OUTPUT_MS, SILENT_RETRY_LIMIT, silentOutputVerdict } from "./encoders.js";
-import { ALIGN, BOUNDS, itemTransform, levelToFactor, sameTransform, smoothFactor } from "./layout.js";
+import { ALIGN, BOUNDS, itemTransform, levelToFactor, pictureWindow, PREVIEW_UI_ROOM, sameTransform, smoothFactor } from "./layout.js";
 import { roundAspect, roundMaskPng } from "./maskImage.js";
 import { materializeSource, winMediaDir } from "./mediaFiles.js";
 import { diffScene, emptyDiff, planScene } from "./scene.js";
@@ -983,7 +983,8 @@ function applyTransform(it, force = false) {
 
 /**
  * Studio's selected layer: OBS draws its own selection box and handles around it in the main preview, as in OBS, and
- * never in the stream. The box goes around a stand-in item on the layer's frame, not around the layer's own item:
+ * never in the stream. A layer Studio draws itself (text, chat, alerts, widgets: on an overlay page) has no item of its
+ * own here, so Studio sends its frame (plan.selection) and the box goes there the same way. The box goes around a stand-in item on the layer's frame, not around the layer's own item:
  * OBS draws no box at all around an item whose source has no picture (a game capture that hasn't caught a game yet
  * is 0 x 0), nor the right shape around a round layer's nested scene. The stand-in is a see-through color that is
  * never shown, so nothing of it reaches the picture, a stream or a recording; it only gives OBS's preview a box to
@@ -992,7 +993,7 @@ function applyTransform(it, force = false) {
 function syncSelectionBox() {
   const osn = st.osn;
   if (!osn || !st.scene) return;
-  const layer = st.plan?.layers.find((l) => l.selected && l.visible) ?? null;
+  const layer = st.plan?.layers.find((l) => l.selected && l.visible) ?? st.plan?.selection ?? null;
   let box = st.selBox;
   if (!layer) {
     if (box?.on) {
@@ -1071,7 +1072,8 @@ function dropSelectionBox() {
 
 /**
  * The vertical picture's selected layer: OBS draws the same selection box and handles in the vertical preview, as in
- * OBS, around a stand-in of its own on the layer's frame (vertical canvas pixels). OBS draws boxes only for the scene on
+ * OBS, around a stand-in of its own on the layer's frame (vertical canvas pixels), or on the frame Studio sends for a
+ * layer it draws itself (plan.selection). OBS draws boxes only for the scene on
  * its output channel (the main scene) and, in each preview, only around items on that preview's canvas: so the stand-in
  * sits in the main scene, beside the nested vertical scene, on the vertical canvas. Like the main one it is a
  * see-through color that is never shown, so nothing of it reaches either picture, a stream, a recording or the TikTok
@@ -1080,7 +1082,7 @@ function dropSelectionBox() {
 function syncVerticalSelectionBox() {
   const osn = st.osn;
   if (!osn || !st.scene || !st.vctx) return;
-  const layer = st.vplan?.layers.find((l) => l.selected && l.visible !== false) ?? null;
+  const layer = st.vplan?.layers.find((l) => l.selected && l.visible !== false) ?? st.vplan?.selection ?? null;
   let box = st.vselBox;
   if (!layer) {
     if (box?.on) {
@@ -1458,16 +1460,6 @@ function handleBuffer(h) {
 /** Which picture a preview is about: "main" (default) or "vertical". */
 const previewCanvas = (c) => (c === "vertical" ? "vertical" : "main");
 const DISPLAY_NAMES = { main: "wl-preview", vertical: "wl-preview-vertical", output: "wl-output-vertical" };
-/**
- * Room around the picture in each preview (main and vertical), in OBS pixels (OBS takes about half as much above and
- * below). OBS draws
- * the selection box 1 pixel outside the layer, so with no room the side of a layer that fills the picture lands
- * outside the preview and isn't drawn: the left side when the preview is a little taller than the picture, the bottom
- * when it's a little wider. For a 16:9 picture, 2 is the least that keeps all four sides of the box on screen (2 at
- * the sides, 1 above and below), and it moves the picture in by at most 2 pixels from where Studio placed the tile.
- */
-export const PREVIEW_UI_ROOM = 2;
-
 function dropDisplay(canvas) {
   const name = st.displays.get(canvas);
   if (!name) return;
@@ -1503,7 +1495,8 @@ function placePreview(canvas) {
     if (canvas === "output") osn.NodeObs.OBS_content_setPaddingColor(name, 0, 0, 0);
     else osn.NodeObs.OBS_content_setPaddingColor(name, 5, 7, 15);
   }
-  const { rect } = want;
+  // Studio's rect is the picture itself: the window takes the room for OBS's box around it as well.
+  const rect = want.picture ? pictureWindow(want.rect, canvas === "main" ? st.plan?.canvas : st.vplan?.canvas) : want.rect;
   osn.NodeObs.OBS_content_moveDisplay(name, Math.round(rect.x), Math.round(rect.y));
   osn.NodeObs.OBS_content_resizeDisplay(name, Math.max(1, Math.round(rect.width)), Math.max(1, Math.round(rect.height)));
   return { shown: true };
@@ -1513,14 +1506,15 @@ function placePreview(canvas) {
  * A picture in its Studio preview tile: a native child window over that part of Studio's window. canvas "vertical"
  * is the vertical picture's own canvas (its 9:16 tile); it shows once Studio has sent the vertical scene.
  */
-function preview({ hwnd, rect, show, canvas }) {
+function preview({ hwnd, rect, show, canvas, picture }) {
   const c = previewCanvas(canvas);
   if (!show) {
     const had = st.previews.get(c);
     st.previews.set(c, { ...(had ?? {}), show: false });
     return placePreview(c);
   }
-  st.previews.set(c, { hwnd, rect, show: true });
+  // picture: Studio's rect is the picture itself (newer Studio), not the whole tile OBS fits the picture into.
+  st.previews.set(c, { hwnd, rect, show: true, picture: picture === true });
   return placePreview(c);
 }
 

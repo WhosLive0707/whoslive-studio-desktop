@@ -91,6 +91,11 @@ if (hello?.trusted) {
             outputWindow: true,
             // restart(): a fresh engine without restarting the app (docs/native-engine.md, "Restart").
             restart: true,
+            // Studio's own layers (text, chat, alerts, widgets) get OBS's selection box too: setScene and
+            // setVerticalScene take the selected one's frame as `selection` (docs/native-engine.md, "Selection").
+            selectionFrame: true,
+            // preview(rect, show, canvas, { picture: true }): rect is the picture itself and OBS draws it exactly there.
+            previewPicture: true,
           },
           /** preview(rect, show, "vertical") shows the vertical picture's own canvas in Studio's 9:16 tile. */
           verticalPreview: true,
@@ -104,8 +109,11 @@ if (hello?.trusted) {
           setVerticalScene: (scene) => engineCall("setVerticalScene", scene ?? { off: true }),
           setAudio: (map) => engineCall("setAudio", map),
           /** rect: the preview tile in CSS pixels of this page; show false hides the native preview. canvas "vertical":
-           *  the vertical picture's own preview (its 9:16 tile), shown once its scene is set (setVerticalScene). */
-          preview: (rect, show = true, canvas = "main") => engineCall("preview", { rect, show, canvas: canvas === "vertical" ? "vertical" : "main" }),
+           *  the vertical picture's own preview (its 9:16 tile), shown once its scene is set (setVerticalScene).
+           *  opts.picture (capabilities.previewPicture): rect is the picture itself, so OBS draws the picture exactly on
+           *  it and keeps the room for its selection box just outside it. */
+          preview: (rect, show = true, canvas = "main", opts) =>
+            engineCall("preview", { rect, show, canvas: canvas === "vertical" ? "vertical" : "main", ...(opts?.picture === true ? { picture: true } : {}) }),
           stream: {
             /** cfg.canvas: "vertical" streams the vertical picture (its own output); the main one otherwise. */
             start: (cfg) => engineCall("startStream", cfg),
