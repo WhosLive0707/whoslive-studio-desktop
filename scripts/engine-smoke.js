@@ -542,6 +542,44 @@ app.whenReady().then(async () => {
       step(CLIPS_ON ? "Record and Clip on the real engine: an MP4 recording and an MP4 clip, both H.264 + AAC" : "Record on the real engine: an MP4 recording, H.264 + AAC (Clip is off)");
     }
 
+    // The replay buffer on its own encoder: on before a stream, saved while live, the relay's link cut mid-stream (what hung
+    // OBS when clips shared the stream's encoder), saved again after, then off, three times over.
+    {
+      const before = engineErrors.length;
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const check = (what, c) => {
+        if (!c?.file || !existsSync(c.file)) throw new Error(`${what}: no file (${JSON.stringify(c)})`);
+        const p = JSON.parse(execFileSync(path.join(engineDir(), "ffprobe.exe"), ["-v", "error", "-show_streams", "-show_format", "-of", "json", c.file]).toString());
+        const v = p.streams.find((s) => s.codec_type === "video"), a = p.streams.find((s) => s.codec_type === "audio");
+        step(`${what}: ${v?.codec_name} ${v?.width}x${v?.height}, ${a?.codec_name}, ${Number(p.format?.duration).toFixed(1)} s`);
+        if (v?.codec_name !== "h264" || v.width !== 1920 || a?.codec_name !== "aac" || !(Number(p.format?.duration) >= 2)) throw new Error(`${what}: not a 1080p H.264 + AAC clip`);
+        rmSync(c.file, { force: true });
+      };
+      for (let round = 1; round <= 3; round++) {
+        const on = await client.call("replay", { op: "start", seconds: 20 });
+        if (!on.on) return fail(`replay buffer: ${JSON.stringify(on)}`);
+        const cut = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+        await new Promise((r) => cut.on("listening", r));
+        cut.on("connection", (ws) => ws.send(JSON.stringify({ type: "ready", sid: `smoke-replay-${round}`, dests: ["Local"], dry: false })));
+        const from = events.length;
+        await client.call("startStream", { url: `ws://127.0.0.1:${cut.address().port}/ingest?t=smoke-replay`, kbps: 3000, prefer: "obs_x264" });
+        await sleep(5000);
+        check(`replay ${round}, live`, await client.call("saveClip"));
+        for (const c of cut.clients) c.terminate();
+        for (let i = 0; i < 100 && !events.slice(from).some((e) => e.event === "closed"); i++) await sleep(100);
+        if (!events.slice(from).some((e) => e.event === "closed")) return fail("replay buffer on, link cut: the stream never closed");
+        await sleep(3000);
+        check(`replay ${round}, after the link dropped`, await client.call("saveClip"));
+        const t = Date.now();
+        await client.call("replay", { op: "stop" });
+        step(`replay ${round}: off in ${Date.now() - t} ms`);
+        cut.close();
+      }
+      const errs = engineErrors.slice(before).filter((x) => /^clips:/.test(x));
+      if (errs.length) return fail(`replay buffer: ${errs.join(" | ")}`);
+      step("the replay buffer: saved live and after a dropped link, on and off three times, and OBS never hung");
+    }
+
     // The built-in bridge (rtmpBridge.js), what the app uses when ffmpeg.exe can't run on a PC (antivirus that blocks or
     // removes it): OBS's own RTMP output publishes to the app instead of to ffmpeg.exe, and the relay must get the same
     // 1080p H.264 + AAC in Matroska, decodable from start to end. Last, so every check above ran on ffmpeg.exe.
