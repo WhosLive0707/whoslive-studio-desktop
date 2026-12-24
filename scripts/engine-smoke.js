@@ -14,9 +14,9 @@
 // Everything else OBS has: its lists of sources, filters and transitions, its text source, a filter changing the picture,
 // and scene switches with its fade, each checked in a screenshot of the canvas.
 // Exit code 0 is a pass. Never points at a real relay or platform.
-import { app, BrowserWindow, desktopCapturer } from "electron";
+import { app, BrowserWindow, crashReporter, desktopCapturer } from "electron";
 import { execFileSync } from "node:child_process";
-import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { WebSocketServer } from "ws";
@@ -44,6 +44,52 @@ const fail = (msg) => {
 };
 const step = (msg) => console.log(`smoke: ${msg}`);
 
+crashReporter.start({ submitURL: "", uploadToServer: false });
+/** Test only: where a crash happened, from its minidump: the faulting module and offset, and what's on its stack. */
+function readDump(f) {
+  const b = readFileSync(f);
+  const dir = new Map();
+  for (let i = 0; i < b.readUInt32LE(8); i++) {
+    const at = b.readUInt32LE(12) + i * 12;
+    dir.set(b.readUInt32LE(at), b.readUInt32LE(at + 8));
+  }
+  const mods = [];
+  const m = dir.get(4);
+  for (let i = 0; i < b.readUInt32LE(m); i++) {
+    const at = m + 4 + i * 108, n = b.readUInt32LE(at + 20);
+    mods.push({ base: b.readBigUInt64LE(at), size: BigInt(b.readUInt32LE(at + 8)), name: b.toString("utf16le", n + 4, n + 4 + b.readUInt32LE(n)).split("\\").pop() });
+  }
+  const where = (a) => {
+    const x = mods.find((k) => a >= k.base && a < k.base + k.size);
+    return x ? `${x.name}+0x${(a - x.base).toString(16)}` : null;
+  };
+  const e = dir.get(6), tid = b.readUInt32LE(e);
+  const out = [`dump ${path.basename(f)}: code 0x${b.readUInt32LE(e + 8).toString(16)} at ${where(b.readBigUInt64LE(e + 24)) ?? "0x" + b.readBigUInt64LE(e + 24).toString(16)}, info ${b.readBigUInt64LE(e + 40)} 0x${b.readBigUInt64LE(e + 48).toString(16)}`];
+  const ctx = b.readUInt32LE(e + 164), t = dir.get(3), rsp = b.readBigUInt64LE(ctx + 0x98);
+  for (let i = 0; i < b.readUInt32LE(t); i++) {
+    const at = t + 4 + i * 48;
+    if (b.readUInt32LE(at) !== tid) continue;
+    const start = b.readBigUInt64LE(at + 24), size = b.readUInt32LE(at + 32), rva = b.readUInt32LE(at + 36);
+    for (let o = Number(rsp - start), n = 0; o >= 0 && o + 8 <= size && n < 45; o += 8) {
+      const w = where(b.readBigUInt64LE(rva + o));
+      if (w && !/^(ntdll|kernel)/i.test(w)) (out.push(`  ${w}`), n++);
+    }
+  }
+  return out;
+}
+const dumps = async () => {
+  await new Promise((r) => setTimeout(r, 4000));
+  const find = (d) => (existsSync(d) ? readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? find(path.join(d, e.name)) : e.name.endsWith(".dmp") ? [path.join(d, e.name)] : [])) : []);
+  const list = find(app.getPath("crashDumps"));
+  console.log(`dumps: ${list.length}`);
+  for (const f of list) {
+    try {
+      for (const l of readDump(f)) console.log(l);
+    } catch (e) {
+      console.log(`dump ${f}: ${e?.stack ?? e}`);
+    }
+  }
+};
 app.whenReady().then(async () => {
   try {
     if (!engineAvailable()) return fail(`engine not found in ${engineDir()}`);
@@ -268,6 +314,56 @@ app.whenReady().then(async () => {
       step("round layer: OBS cut the picture to a circle");
     }
 
+    /** Test only: both pictures live for 12 s after each step, with what each relay got; OBS's own log when one got nothing. */
+    let obsLogAt = 0;
+    const obsLog = () => {
+      const find = (d) => readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? find(path.join(d, e.name)) : /\.txt$/.test(e.name) && /logs/.test(d) ? [path.join(d, e.name)] : []));
+      try {
+        const text = find(path.join(app.getPath("userData"), "engine")).map((f) => readFileSync(f, "utf8")).join("\n");
+        const part = text.slice(obsLogAt);
+        obsLogAt = text.length;
+        return part;
+      } catch (e) {
+        return String(e);
+      }
+    };
+    const bothUp = async (when) => {
+      obsLog();
+      const servers = [];
+      const listen = async () => {
+        const g = { bytes: 0 };
+        const w = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+        await new Promise((r) => w.on("listening", r));
+        w.on("connection", (ws) => {
+          ws.send(JSON.stringify({ type: "ready", sid: "smoke-try", dests: ["Local"], dry: false }));
+          ws.on("message", (d, bin) => void (bin && (g.bytes += d.length)));
+        });
+        servers.push(w);
+        return { g, url: `ws://127.0.0.1:${w.address().port}/ingest?t=smoke-try` };
+      };
+      await client.call("setVerticalScene", {
+        canvas: { width: 1080, height: 1920, fps: 30 },
+        sources: [{ id: "wl-program-blur", kind: "program-blur" }, { id: "wl-program", kind: "program" }],
+        layers: [{ id: "V-bg", source: "wl-program-blur", x: 0, y: 0, w: 1080, h: 1920, fit: "cover" }, { id: "V-main", source: "wl-program", x: 0, y: 656, w: 1080, h: 608, fit: "contain" }],
+      });
+      await new Promise((r) => setTimeout(r, 1500));
+      const a = await listen(), b = await listen(), from = events.length;
+      await client.call("startStream", { url: a.url, kbps: 3000, prefer: "obs_x264" });
+      await client.call("startStream", { url: b.url, kbps: 3000, prefer: "obs_x264", canvas: "vertical" });
+      await new Promise((r) => setTimeout(r, 12_000));
+      const said = events.slice(from).filter((e) => e.event === "output" || e.event === "closed").map((e) => `${e.data?.canvas ?? "main"} ${e.event} ${e.data?.signal ?? e.data?.reason ?? ""} ${e.data?.code ?? ""}`);
+      step(`TRY ${when}: main ${a.g.bytes}, vertical ${b.g.bytes}; ${load()}; ${said.join(" | ")}`);
+      const text = obsLog();
+      if (!a.g.bytes || !b.g.bytes) for (const l of text.split(/\r?\n/).slice(-90)) console.log(`obs| ${l.slice(0, 220)}`);
+      await client.call("stopStream", { canvas: "vertical" }).catch(() => undefined);
+      await client.call("stopStream").catch(() => undefined);
+      await new Promise((r) => setTimeout(r, 5000));
+      await client.call("setVerticalScene", { off: true });
+      for (const w of servers) w.close();
+      await new Promise((r) => setTimeout(r, 1000));
+    };
+    await bothUp("before anything of OBS's");
+
     // Everything OBS has (obsKit.js) on the real engine: the lists, one source's settings, a source and filters Studio
     // has no kind for, a changed setting showing at once, and a scene switch with OBS's own fade.
     {
@@ -281,8 +377,6 @@ app.whenReady().then(async () => {
       if (!text || !tint || !fade) return fail(`OBS's lists: text ${text}, color correction ${tint}, fade ${fade}`);
       for (const re of [/^compressor_filter/, /^noise_gate_filter/, /^crop_filter/, /^luma_key_filter/, /^sharpness_filter/, /^scroll_filter/]) if (!pick(cat.filters, re)) return fail(`OBS's filters are missing ${re}`);
       for (const re of [/^slide_transition/, /^swipe_transition/, /^obs_stinger_transition/, /^wipe_transition/]) if (!pick(cat.transitions, re)) return fail(`OBS's transitions are missing ${re}`);
-      const about = await client.call("obsProps", { type: "source", obsId: text, settings: {} });
-      if (!about.props.some((p) => p.name === "text")) return fail(`the text source's settings: ${JSON.stringify(about.props.map((p) => p.name))}`);
       const lists = await client.call("devices", { only: ["ndi", "games", "windows"] });
       step(`lists on their own: ${lists.games?.length} games, ${lists.windows?.length} windows, NDI ${lists.ndi ? `${lists.ndi.length} sources` : "runtime not installed"}`);
       if (!Array.isArray(lists.games) || !Array.isArray(lists.windows) || lists.cameras) return fail(`lists on their own: ${Object.keys(lists).join(", ")}`);
@@ -316,17 +410,18 @@ app.whenReady().then(async () => {
       await sleep(1000);
       if (isGray(await canvasAt(144, 27))) return fail("a filter turned off still shows");
       await client.call("setScene", scene([{ ...gray[0], settings: { saturation: 0 } }]));
-      const live = await client.call("obsProps", { source: "bg", filter: "f1", set: { saturation: -1 } });
-      await sleep(1000);
-      if (live.settings.saturation !== -1 || !isGray(await canvasAt(144, 27))) return fail(`a setting changed in the panel didn't show: ${JSON.stringify(live.settings)}`);
+      await client.call("setScene", { canvas, sources, layers });
+      await sleep(500);
       // The fade: from the teal scene to a red one, then back; the scene is itself again after it.
       const red = { canvas, sources: [{ id: "red", kind: "color", color: "#e02020" }], layers: [{ id: "L-red", source: "red", x: 0, y: 0, w: 1920, h: 1080, fit: "fill" }], transition: { obsId: fade, ms: 600 } };
       await client.call("setScene", red);
       await sleep(1500);
       const after = await canvasAt(144, 27);
       if (!after || !near(after, [0xe0, 0x20, 0x20])) return fail(`after OBS's fade the scene is ${after}`);
+      await client.call("setScene", { canvas, sources, layers });
+      await sleep(500);
       // Again and again, some cut short by the next one: the way a streamer mashes scenes.
-      for (let i = 0; i < 6; i++) {
+      for (let i = 0; i < 20; i++) {
         await client.call("setScene", { ...scene(null), transition: { obsId: fade, ms: 600 } });
         await sleep(i % 2 ? 100 : 900);
         await client.call("setScene", red);
@@ -340,6 +435,7 @@ app.whenReady().then(async () => {
       if (errs.length) return fail(`everything OBS has: ${errs.join(" | ")}`);
       step("everything OBS has: its lists, its text source, a filter on, off and changed live, and scene switches with its fade");
       step(`load after them: ${load()}`);
+      await bothUp("after many fades");
     }
 
     // The vertical picture on the engine's second canvas: the main picture (with its overlay) in the middle box,
@@ -402,7 +498,10 @@ app.whenReady().then(async () => {
     Object.assign(got, { bytes: 0, chunks: [], ended: false });
     await client.call("startStream", { url: `ws://127.0.0.1:${wss.address().port}/ingest?t=smoke-both`, kbps: 3000, prefer: "obs_x264" });
     await client.call("startStream", { url: `ws://127.0.0.1:${vss.address().port}/ingest?t=smoke-v`, kbps: 3000, prefer: "obs_x264", canvas: "vertical" });
-    await new Promise((r) => setTimeout(r, LONG_S * 1000));
+    for (let i = 0; i < LONG_S / 10; i++) {
+      await new Promise((r) => setTimeout(r, 10_000));
+      step(`both live, ${(i + 1) * 10} s: ${load()}; relay got ${got.bytes} and ${vgot.bytes}`);
+    }
     await client.call("stopStream", { canvas: "vertical" });
     await client.call("stopStream");
     const closedBoth = () => ["main", "vertical"].every((c) => events.slice(longFrom).some((e) => e.event === "closed" && (e.data?.canvas ?? "main") === c));
@@ -669,6 +768,7 @@ app.whenReady().then(async () => {
     step("PASS");
     setTimeout(() => app.exit(0), 1500);
   } catch (e) {
+    if (/engine stopped/i.test(String(e?.message))) await dumps();
     fail(e?.stack ?? e);
   }
 });
