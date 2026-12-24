@@ -14,7 +14,7 @@
 // Everything else OBS has: its lists of sources, filters and transitions, its text source, a filter changing the picture,
 // and scene switches with its fade, each checked in a screenshot of the canvas.
 // Exit code 0 is a pass. Never points at a real relay or platform.
-import { app, BrowserWindow, desktopCapturer } from "electron";
+import { app, BrowserWindow, crashReporter, desktopCapturer } from "electron";
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -44,6 +44,52 @@ const fail = (msg) => {
 };
 const step = (msg) => console.log(`smoke: ${msg}`);
 
+crashReporter.start({ submitURL: "", uploadToServer: false });
+/** Test only: where a crash happened, from its minidump: the faulting module and offset, and what's on its stack. */
+function readDump(f) {
+  const b = readFileSync(f);
+  const dir = new Map();
+  for (let i = 0; i < b.readUInt32LE(8); i++) {
+    const at = b.readUInt32LE(12) + i * 12;
+    dir.set(b.readUInt32LE(at), b.readUInt32LE(at + 8));
+  }
+  const mods = [];
+  const m = dir.get(4);
+  for (let i = 0; i < b.readUInt32LE(m); i++) {
+    const at = m + 4 + i * 108, n = b.readUInt32LE(at + 20);
+    mods.push({ base: b.readBigUInt64LE(at), size: BigInt(b.readUInt32LE(at + 8)), name: b.toString("utf16le", n + 4, n + 4 + b.readUInt32LE(n)).split("\\").pop() });
+  }
+  const where = (a) => {
+    const x = mods.find((k) => a >= k.base && a < k.base + k.size);
+    return x ? `${x.name}+0x${(a - x.base).toString(16)}` : null;
+  };
+  const e = dir.get(6), tid = b.readUInt32LE(e);
+  const out = [`dump ${path.basename(f)}: code 0x${b.readUInt32LE(e + 8).toString(16)} at ${where(b.readBigUInt64LE(e + 24)) ?? "0x" + b.readBigUInt64LE(e + 24).toString(16)}, info ${b.readBigUInt64LE(e + 40)} 0x${b.readBigUInt64LE(e + 48).toString(16)}`];
+  const ctx = b.readUInt32LE(e + 164), t = dir.get(3), rsp = b.readBigUInt64LE(ctx + 0x98);
+  for (let i = 0; i < b.readUInt32LE(t); i++) {
+    const at = t + 4 + i * 48;
+    if (b.readUInt32LE(at) !== tid) continue;
+    const start = b.readBigUInt64LE(at + 24), size = b.readUInt32LE(at + 32), rva = b.readUInt32LE(at + 36);
+    for (let o = Number(rsp - start), n = 0; o >= 0 && o + 8 <= size && n < 45; o += 8) {
+      const w = where(b.readBigUInt64LE(rva + o));
+      if (w && !/^(ntdll|kernel)/i.test(w)) (out.push(`  ${w}`), n++);
+    }
+  }
+  return out;
+}
+const dumps = async () => {
+  await new Promise((r) => setTimeout(r, 4000));
+  const find = (d) => (existsSync(d) ? readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? find(path.join(d, e.name)) : e.name.endsWith(".dmp") ? [path.join(d, e.name)] : [])) : []);
+  const list = find(app.getPath("crashDumps"));
+  console.log(`dumps: ${list.length}`);
+  for (const f of list) {
+    try {
+      for (const l of readDump(f)) console.log(l);
+    } catch (e) {
+      console.log(`dump ${f}: ${e?.stack ?? e}`);
+    }
+  }
+};
 app.whenReady().then(async () => {
   try {
     if (!engineAvailable()) return fail(`engine not found in ${engineDir()}`);
@@ -115,6 +161,26 @@ app.whenReady().then(async () => {
     // The overlay page's browser starts with the scene; give it a moment before the stream starts.
     await new Promise((r) => setTimeout(r, 3000));
 
+    try {
+      const cat = await client.call("obsCatalog");
+      const text = cat.sources.find((x) => /^text_gdiplus/.test(x.id)).id;
+      for (let i = 0; i < 40; i++) {
+        const r = await client.call("obsProps", { type: "source", obsId: text, settings: {} });
+        if (i % 10 === 0) step(`settings of ${text}, read ${i + 1}: ${r.props.length}`);
+      }
+      for (const [type, list] of [["source", cat.sources], ["filter", cat.filters], ["transition", cat.transitions]])
+        for (const x of list) {
+          let n = 0;
+          for (let i = 0; i < 6; i++) n = (await client.call("obsProps", { type, obsId: x.id, settings: {} })).props.length;
+          step(`settings of ${type} ${x.id}: ${n}`);
+        }
+      await new Promise((r) => setTimeout(r, 5000));
+      step("STRESS PASSED");
+    } catch (e) {
+      step(`STRESS FAILED: ${e?.message ?? e}`);
+      await dumps();
+      return fail("stress");
+    }
     const got = { bytes: 0, chunks: [], ended: false, url: "" };
     const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
     await new Promise((r) => wss.on("listening", r));
