@@ -48,6 +48,11 @@ app.whenReady().then(async () => {
     const win = new BrowserWindow({ width: 1280, height: 800, show: true });
     await win.loadURL("about:blank");
     const events = [];
+    /** How hard OBS is working right now, from its last numbers. */
+    const load = () => {
+      const d = events.filter((e) => e.event === "stats").at(-1)?.data;
+      return d ? `${d.cpu}% cpu, ${d.fps} fps, ${d.renderMs} ms a frame, ${d.laggedFrames} late` : "unknown";
+    };
     const engineErrors = [];
     const startup = [];
     const client = new EngineClient({
@@ -261,6 +266,22 @@ app.whenReady().then(async () => {
       step("round layer: OBS cut the picture to a circle");
     }
 
+    /** The vertical picture on its own canvas next to the main one, for a few seconds: how hard OBS works with both up. */
+    const bothUp = async (when) => {
+      await client.call("setVerticalScene", {
+        canvas: { width: 1080, height: 1920, fps: 30 },
+        sources: [{ id: "wl-program-blur", kind: "program-blur" }, { id: "wl-program", kind: "program" }],
+        layers: [{ id: "V-bg", source: "wl-program-blur", x: 0, y: 0, w: 1080, h: 1920, fit: "cover" }, { id: "V-main", source: "wl-program", x: 0, y: 656, w: 1080, h: 608, fit: "contain" }],
+      });
+      await new Promise((r) => setTimeout(r, 4000));
+      step(`both pictures up, ${when}: ${load()}`);
+      await client.call("setVerticalScene", { off: true });
+      await new Promise((r) => setTimeout(r, 1500));
+      step(`only the main one again: ${load()}`);
+    };
+    await bothUp("before anything of OBS's");
+
+
     // The vertical picture on the engine's second canvas: the main picture (with its overlay) in the middle box,
     // the main picture blurred and dimmed behind it, streamed to its own relay link.
     await client.call("setVerticalScene", {
@@ -320,7 +341,10 @@ app.whenReady().then(async () => {
     Object.assign(got, { bytes: 0, chunks: [], ended: false });
     await client.call("startStream", { url: `ws://127.0.0.1:${wss.address().port}/ingest?t=smoke-both`, kbps: 3000, prefer: "obs_x264" });
     await client.call("startStream", { url: `ws://127.0.0.1:${vss.address().port}/ingest?t=smoke-v`, kbps: 3000, prefer: "obs_x264", canvas: "vertical" });
-    await new Promise((r) => setTimeout(r, LONG_S * 1000));
+    for (let i = 0; i < LONG_S / 10; i++) {
+      await new Promise((r) => setTimeout(r, 10_000));
+      step(`both live, ${(i + 1) * 10} s: ${load()}; relay got ${got.bytes} and ${vgot.bytes}`);
+    }
     await client.call("stopStream", { canvas: "vertical" });
     await client.call("stopStream");
     const closedBoth = () => ["main", "vertical"].every((c) => events.slice(longFrom).some((e) => e.event === "closed" && (e.data?.canvas ?? "main") === c));
