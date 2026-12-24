@@ -175,10 +175,9 @@ class Scene {
     return [...this.items];
   }
   duplicate(name, type) {
+    // As the real one: what comes back has none of a scene's methods.
     log.push(["scene-copy", this.name, name, type]);
-    const c = new Scene(name);
-    for (const it of this.items) c.add(it.source);
-    return c;
+    return {};
   }
   release() {
     log.push(["scene-release", this.name]);
@@ -292,7 +291,8 @@ class ReplayBuffer {
   }
   start() {
     this.active = true;
-    log.push(["rb-start", { path: this.path, format: this.format, fileFormat: this.fileFormat, prefix: this.prefix, suffix: this.suffix, duration: this.duration, mixer: this.mixer, usesStream: this.usesStream, sharesStream: !!this.streaming && this.recording?.streaming === this.streaming && this.recording?.useStreamEncoders === true, video: this.video?.vid ?? null }]);
+    log.push(["rb-start", { path: this.path, format: this.format, fileFormat: this.fileFormat, prefix: this.prefix, suffix: this.suffix, duration: this.duration, mixer: this.mixer, usesStream: this.usesStream, sharesStream: !!this.streaming && this.recording?.streaming === this.streaming && this.recording?.useStreamEncoders === true, encoder: this.recording?.videoEncoder?.name ?? null, video: this.video?.vid ?? null }]);
+    if (process.env.MOCK_RB_FAIL) return void setTimeout(() => ((this.active = false), this.signalHandler?.({ type: "replay-buffer", signal: "stop", code: -8, error: "no" })), 5);
     setTimeout(() => this.signalHandler?.({ type: "replay-buffer", signal: "start", code: 0 }), 5);
   }
   save() {
@@ -309,6 +309,7 @@ class ReplayBuffer {
     log.push(["rb-stop", force === true]);
     if (!this.active) return;
     this.active = false;
+    if (process.env.MOCK_RB_NO_STOP) return;
     setTimeout(() => this.signalHandler?.({ type: "replay-buffer", signal: "stop", code: 0 }), 5);
   }
   lastFile() {
