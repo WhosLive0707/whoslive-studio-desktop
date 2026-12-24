@@ -421,16 +421,19 @@ const STINGER_MS = 20_000;
 
 /**
  * What's on screen now as a scene of its own, showing the same sources (a camera opens once), each where it is. Item by
- * item: obs-studio-node's own scene copy comes back without the scene's methods.
+ * item: obs-studio-node's own scene copy comes back without the scene's methods. A private one, and dropCopy() takes its
+ * items out before letting go: OBS keeps a public scene itself (with every source in it) until it's removed, so a copy
+ * per switch piled up, and after a dozen the engine froze.
  */
 let copies = 0;
 function copyOfScene() {
-  const old = st.osn.SceneFactory.create(`wl-program-before-${++copies}`);
+  const old = { scene: st.osn.SceneFactory.createPrivate(`wl-program-before-${++copies}`), items: [] };
   for (const from of st.scene.getItems()) {
     const input = from.source;
     // The vertical picture and the preview's selection boxes live in the scene too, for their own canvas: not in the copy.
     if (!input || ["wl-vertical", "wl-selection-box", "wl-vertical-selection-box"].includes(input.name) || !from.visible) continue;
-    const to = old.add(input);
+    const to = old.scene.add(input);
+    old.items.push(to);
     try {
       to.video = st.ctx;
     } catch {
@@ -440,6 +443,17 @@ function copyOfScene() {
     to.visible = true;
   }
   return old;
+}
+
+/** The transition and the copy it ran from, gone from OBS. */
+function dropCopy(tr, old) {
+  for (const f of [() => tr?.release(), ...(old?.items ?? []).map((it) => () => it.remove()), () => old?.scene.release()]) {
+    try {
+      f();
+    } catch {
+      /* gone */
+    }
+  }
 }
 
 /**
@@ -456,17 +470,11 @@ function startTransition(t) {
   let old = null, tr = null;
   try {
     old = copyOfScene();
-    tr = osn.TransitionFactory.create(obsId, `wl-switch-${Date.now()}`, cleanSettings(t.settings, pathAllowed));
-    tr.set(old);
+    tr = osn.TransitionFactory.createPrivate(obsId, `wl-switch-${Date.now()}`, cleanSettings(t.settings, pathAllowed));
+    tr.set(old.scene);
   } catch (e) {
     log("transition", "error", `${obsId}: ${e?.message ?? e}`);
-    for (const x of [tr, old]) {
-      try {
-        x?.release();
-      } catch {
-        /* gone */
-      }
-    }
+    dropCopy(tr, old);
     return null;
   }
   const ms = Math.max(50, Math.min(20_000, Math.round(Number(t.ms)) || 300));
@@ -490,13 +498,7 @@ function endTransition() {
   } catch {
     /* going down */
   }
-  for (const x of [s.tr, s.old]) {
-    try {
-      x.release();
-    } catch {
-      /* gone */
-    }
-  }
+  dropCopy(s.tr, s.old);
 }
 
 /* ---------------- the overlay part (OBS's browser source, loaded on demand) ---------------- */
