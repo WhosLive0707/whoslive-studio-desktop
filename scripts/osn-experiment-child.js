@@ -90,6 +90,42 @@ const log = (m) => process.parentPort.postMessage(`exp: ${m}`);
         log(`${name} screenshot failed: ${e?.stack ?? e}`);
       }
     }
+    // What a scene switch's copy leaves behind (host.js copyOfScene): a color only the copy still holds must be gone from
+    // OBS once the copy is dropped.
+    const still = (name) => {
+      try {
+        return !!osn.InputFactory.fromName(name);
+      } catch {
+        return false;
+      }
+    };
+    for (const [how, make, clean] of [
+      ["public, released", "create", false],
+      ["public, items out, released", "create", true],
+      ["private, released", "createPrivate", false],
+      ["private, items out, released", "createPrivate", true],
+    ]) {
+      const n = `leak ${how}`;
+      try {
+        const c = color(n, 0xff00ffff, 100, 100);
+        const scene = osn.SceneFactory[make](`copy ${how}`);
+        const it = put(scene, c, ctx, { x: 0, y: 0 }, { x: 1, y: 1 });
+        const fade = osn.TransitionFactory.createPrivate("fade_transition", `fade ${how}`);
+        fade.set(scene);
+        osn.Global.setOutputSource(0, fade);
+        fade.start(200, S);
+        await new Promise((r) => setTimeout(r, 500));
+        osn.Global.setOutputSource(0, tr);
+        fade.release();
+        if (clean) it.remove();
+        scene.release();
+        c.release();
+        await new Promise((r) => setTimeout(r, 700));
+        log(`copy ${how}: its source is ${still(n) ? "STILL IN OBS" : "gone"}`);
+      } catch (e) {
+        log(`copy ${how}: ${e?.message ?? e}`);
+      }
+    }
     log("done");
     setTimeout(() => process.exit(0), 500);
   } catch (e) {

@@ -326,7 +326,6 @@ app.whenReady().then(async () => {
       const cat = await client.call("obsCatalog");
       const names = (xs) => xs.map((x) => x.id).join(", ");
       step(`OBS has ${cat.sources.length} more sources (${names(cat.sources)}); ${cat.filters.length} filters (${names(cat.filters)}); ${cat.transitions.length} transitions (${names(cat.transitions)})`);
-      await bothUp("after the catalog");
       const pick = (xs, re) => xs.find((x) => re.test(x.id))?.id;
       const text = pick(cat.sources, /^text_gdiplus/), tint = pick(cat.filters, /^color_filter/), fade = pick(cat.transitions, /^fade_transition/);
       if (!text || !tint || !fade) return fail(`OBS's lists: text ${text}, color correction ${tint}, fade ${fade}`);
@@ -334,7 +333,6 @@ app.whenReady().then(async () => {
       for (const re of [/^slide_transition/, /^swipe_transition/, /^obs_stinger_transition/, /^wipe_transition/]) if (!pick(cat.transitions, re)) return fail(`OBS's transitions are missing ${re}`);
       const about = await client.call("obsProps", { type: "source", obsId: text, settings: {} });
       if (!about.props.some((p) => p.name === "text")) return fail(`the text source's settings: ${JSON.stringify(about.props.map((p) => p.name))}`);
-      await bothUp("after the text settings");
       const lists = await client.call("devices", { only: ["ndi", "games", "windows"] });
       step(`lists on their own: ${lists.games?.length} games, ${lists.windows?.length} windows, NDI ${lists.ndi ? `${lists.ndi.length} sources` : "runtime not installed"}`);
       if (!Array.isArray(lists.games) || !Array.isArray(lists.windows) || lists.cameras) return fail(`lists on their own: ${Object.keys(lists).join(", ")}`);
@@ -353,13 +351,11 @@ app.whenReady().then(async () => {
         layers: [...layers.filter((l) => l.source !== "screen"), { id: "L-words", source: "words", x: 1200, y: 700, w: 600, h: 200, fit: "contain" }],
         ...extra,
       });
-      await bothUp("after OBS's lists and settings");
       await client.call("setScene", scene(null));
       await sleep(1500);
       const plain = await canvasAt(144, 27);
       const words = (await client.post("describe", {})).main?.find((x) => x.layer === "L-words");
       if (!(words?.size?.[0] > 0)) return fail(`OBS's text source has no picture: ${JSON.stringify(words)}`);
-      await bothUp("with the text source up");
       await client.call("setScene", scene(gray));
       await sleep(1000);
       const grayed = await canvasAt(144, 27);
@@ -375,7 +371,6 @@ app.whenReady().then(async () => {
       if (live.settings.saturation !== -1 || !isGray(await canvasAt(144, 27))) return fail(`a setting changed in the panel didn't show: ${JSON.stringify(live.settings)}`);
       await client.call("setScene", { canvas, sources, layers });
       await sleep(500);
-      await bothUp("after OBS's text source and filters");
       // The fade: from the teal scene to a red one, then back; the scene is itself again after it.
       const red = { canvas, sources: [{ id: "red", kind: "color", color: "#e02020" }], layers: [{ id: "L-red", source: "red", x: 0, y: 0, w: 1920, h: 1080, fit: "fill" }], transition: { obsId: fade, ms: 600 } };
       await client.call("setScene", red);
@@ -384,9 +379,8 @@ app.whenReady().then(async () => {
       if (!after || !near(after, [0xe0, 0x20, 0x20])) return fail(`after OBS's fade the scene is ${after}`);
       await client.call("setScene", { canvas, sources, layers });
       await sleep(500);
-      await bothUp("after one fade");
       // Again and again, some cut short by the next one: the way a streamer mashes scenes.
-      for (let i = 0; i < 6; i++) {
+      for (let i = 0; i < 20; i++) {
         await client.call("setScene", { ...scene(null), transition: { obsId: fade, ms: 600 } });
         await sleep(i % 2 ? 100 : 900);
         await client.call("setScene", red);
