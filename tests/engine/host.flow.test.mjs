@@ -1531,6 +1531,12 @@ test("a scene switch with a transition: from a copy of what's on screen, then cl
   await new Promise((r) => setTimeout(r, 600));
   const all = h.osnLog().slice(mark);
   assert.equal(all.filter((e) => e[0] === "scene-release" && /^wl-program-before/.test(e[1])).length, 2, "both copies gone");
+  assert.ok(all.filter((e) => e[0] === "scene" && /^wl-program-before/.test(e[1])).every((e) => e[2] === true), "a private copy: OBS keeps a public scene until it's removed");
+  for (const name of new Set(all.filter((e) => e[0] === "scene-release" && /^wl-program-before/.test(e[1])).map((e) => e[1]))) {
+    const put = all.filter((e) => e[0] === "add-item" && e[2] === name).length;
+    const gone = all.slice(0, all.findIndex((e) => e[0] === "scene-release" && e[1] === name)).filter((e) => e[0] === "remove-item" && e[2] === name).length;
+    assert.ok(put > 0 && gone === put, `${name}: its ${put} items go before it does (${gone} did)`);
+  }
   assert.equal(all.filter((e) => e[0] === "output-source" && e[1] === 0).at(-1)[2], "wl-transition", "back on the scene itself");
   const after = h.osnLog().length;
   await h.call("setScene", { ...scene(9), transition: { obsId: "not_a_transition", ms: 100 } });

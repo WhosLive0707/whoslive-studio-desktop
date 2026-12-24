@@ -55,11 +55,16 @@ test("properties: every type Studio draws, hidden ones left out, a broken one en
     { name: "t", description: "Text", type: 4, value: { value: "hi" }, details: { type: 2 } }, { name: "p", description: "File", type: 5, value: "", details: { type: 0, filter: "Images (*.png)" } },
     { name: "l", description: "Mode", type: 6, value: 1, details: { items: [{ name: "One", value: 1 }] } }, { name: "b", description: "Go", type: 8 }, { name: "g", type: 12 },
   ];
-  const at = (i) => ({ ...list[i], is_last: () => i === list.length - 1, next: () => at(i + 1) });
-  const got = describeProps({ first: () => at(0) });
+  // As obs-studio-node's: one is made on the list it belongs to, at a number (one it can't read leaves a gap).
+  const props = (all) => {
+    class Prop { constructor(on, i) { assert.equal(on, me, "made on the list that's held"); if (all[i]?.bad) throw new Error("gone"); Object.assign(this, all[i]); } next() { assert.fail("next() isn't safe"); } }
+    const me = { count: () => all.filter(Boolean).length, first: () => new Prop(me, 0) };
+    return me;
+  };
+  const got = describeProps(props([list[0], undefined, ...list.slice(1)]));
   assert.deepEqual(got.map((p) => [p.name, p.kind]), [["a", "check"], ["n", "number"], ["t", "text"], ["p", "path"], ["l", "list"], ["b", "button"], ["g", "group"]]);
   assert.deepEqual(got[1], { name: "n", label: "Gain", kind: "number", value: 2, float: true, min: -30, max: 30, step: 0.1, slider: true });
   assert.equal(got[2].value, "hi");
-  assert.deepEqual(describeProps({ first: () => ({ name: "x", type: 1, is_last: () => false, next() { throw new Error("gone"); } }) }).length, 1);
+  assert.deepEqual(describeProps(props([{ name: "x", type: 1 }, { bad: true }, { name: "y", type: 1 }])).length, 1);
   assert.deepEqual(describeProps(null), []);
 });
