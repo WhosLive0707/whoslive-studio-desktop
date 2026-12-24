@@ -50,6 +50,11 @@ app.whenReady().then(async () => {
     const win = new BrowserWindow({ width: 1280, height: 800, show: true });
     await win.loadURL("about:blank");
     const events = [];
+    /** How hard OBS is working right now, from its last numbers. */
+    const load = () => {
+      const d = events.filter((e) => e.event === "stats").at(-1)?.data;
+      return d ? `${d.cpu}% cpu, ${d.fps} fps, ${d.renderMs} ms a frame, ${d.laggedFrames} late` : "unknown";
+    };
     const engineErrors = [];
     const startup = [];
     const client = new EngineClient({
@@ -334,17 +339,7 @@ app.whenReady().then(async () => {
       const errs = engineErrors.slice(before);
       if (errs.length) return fail(`everything OBS has: ${errs.join(" | ")}`);
       step("everything OBS has: its lists, its text source, a filter on, off and changed live, and scene switches with its fade");
-      // The virtual camera, for the log only: this machine may refuse to register it.
-      try {
-        const vc = await client.call("virtualCamera", { op: "status" });
-        if (!vc.installed) await client.call("virtualCamera", { op: "install" });
-        const on = await client.call("virtualCamera", { op: "start" });
-        await sleep(1500);
-        const off = await client.call("virtualCamera", { op: "stop" });
-        step(`virtual camera: ${JSON.stringify({ before: vc, started: on, stopped: off })}`);
-      } catch (e) {
-        step(`virtual camera: couldn't be tried here (${e?.message ?? e})`);
-      }
+      step(`load after them: ${load()}`);
     }
 
     // The vertical picture on the engine's second canvas: the main picture (with its overlay) in the middle box,
@@ -402,6 +397,7 @@ app.whenReady().then(async () => {
     // the minute mark (a vertical picture once went black after about a minute live) and past a parked-source sweep.
     const LONG_S = 90;
     const longFrom = events.length;
+    step(`load before both pictures go live: ${load()}`);
     const longErrs = engineErrors.length;
     Object.assign(got, { bytes: 0, chunks: [], ended: false });
     await client.call("startStream", { url: `ws://127.0.0.1:${wss.address().port}/ingest?t=smoke-both`, kbps: 3000, prefer: "obs_x264" });
@@ -578,6 +574,37 @@ app.whenReady().then(async () => {
       const errs = engineErrors.slice(before).filter((x) => /^clips:/.test(x));
       if (errs.length) return fail(`replay buffer: ${errs.join(" | ")}`);
       step("the replay buffer: saved live and after a dropped link, on and off three times, and OBS never hung");
+    }
+
+    // The virtual camera on and off, then a stream: it must leave nothing behind that slows OBS or keeps a stream from
+    // starting. This machine may refuse to register it (logged, not a failure).
+    {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const before = load();
+      let on = null;
+      try {
+        const vc = await client.call("virtualCamera", { op: "status" });
+        if (!vc.installed) await client.call("virtualCamera", { op: "install" });
+        on = await client.call("virtualCamera", { op: "start" });
+        await sleep(3000);
+        const during = load();
+        const off = await client.call("virtualCamera", { op: "stop" });
+        await sleep(3000);
+        step(`virtual camera: ${JSON.stringify({ before: vc, started: on, stopped: off })}; load before ${before}, during ${during}, after ${load()}`);
+      } catch (e) {
+        step(`virtual camera: couldn't be tried here (${e?.message ?? e})`);
+      }
+      if (on?.on) {
+        const from = events.length;
+        Object.assign(got, { bytes: 0, chunks: [], ended: false });
+        await client.call("startStream", { url: `ws://127.0.0.1:${wss.address().port}/ingest?t=smoke-vcam`, kbps: 3000, prefer: "obs_x264" });
+        await sleep(12_000);
+        const bytes = got.bytes;
+        await client.call("stopStream");
+        for (let i = 0; i < 80 && !events.slice(from).some((x) => x.event === "closed"); i++) await sleep(100);
+        if (bytes < 200_000) return fail(`a stream after the virtual camera: the relay got ${bytes} bytes in 12 s, load ${load()}`);
+        step(`a stream after the virtual camera: ${bytes} bytes in 12 s, load ${load()}`);
+      }
     }
 
     // The built-in bridge (rtmpBridge.js), what the app uses when ffmpeg.exe can't run on a PC (antivirus that blocks or
