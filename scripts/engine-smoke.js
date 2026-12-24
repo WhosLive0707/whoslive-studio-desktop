@@ -268,21 +268,6 @@ app.whenReady().then(async () => {
       step("round layer: OBS cut the picture to a circle");
     }
 
-    /** The vertical picture on its own canvas next to the main one, for a few seconds: how hard OBS works with both up. */
-    const bothUp = async (when) => {
-      await client.call("setVerticalScene", {
-        canvas: { width: 1080, height: 1920, fps: 30 },
-        sources: [{ id: "wl-program-blur", kind: "program-blur" }, { id: "wl-program", kind: "program" }],
-        layers: [{ id: "V-bg", source: "wl-program-blur", x: 0, y: 0, w: 1080, h: 1920, fit: "cover" }, { id: "V-main", source: "wl-program", x: 0, y: 656, w: 1080, h: 608, fit: "contain" }],
-      });
-      await new Promise((r) => setTimeout(r, 4000));
-      step(`both pictures up, ${when}: ${load()}`);
-      await client.call("setVerticalScene", { off: true });
-      await new Promise((r) => setTimeout(r, 1500));
-      step(`only the main one again: ${load()}`);
-    };
-    await bothUp("before anything of OBS's");
-
     // Everything OBS has (obsKit.js) on the real engine: the lists, one source's settings, a source and filters Studio
     // has no kind for, a changed setting showing at once, and a scene switch with OBS's own fade.
     {
@@ -296,6 +281,11 @@ app.whenReady().then(async () => {
       if (!text || !tint || !fade) return fail(`OBS's lists: text ${text}, color correction ${tint}, fade ${fade}`);
       for (const re of [/^compressor_filter/, /^noise_gate_filter/, /^crop_filter/, /^luma_key_filter/, /^sharpness_filter/, /^scroll_filter/]) if (!pick(cat.filters, re)) return fail(`OBS's filters are missing ${re}`);
       for (const re of [/^slide_transition/, /^swipe_transition/, /^obs_stinger_transition/, /^wipe_transition/]) if (!pick(cat.transitions, re)) return fail(`OBS's transitions are missing ${re}`);
+      // Every one's settings, over and over: reading them once crashed the engine about one time in ten (obsKit.js withProp).
+      for (let i = 0; i < 40; i++) await client.call("obsProps", { type: "source", obsId: text, settings: {} });
+      for (const [type, list] of [["source", cat.sources], ["filter", cat.filters], ["transition", cat.transitions]])
+        for (const x of list) for (let i = 0; i < 5; i++) await client.call("obsProps", { type, obsId: x.id, settings: {} });
+      step("the settings of all of them, read again and again");
       const about = await client.call("obsProps", { type: "source", obsId: text, settings: {} });
       if (!about.props.some((p) => p.name === "text")) return fail(`the text source's settings: ${JSON.stringify(about.props.map((p) => p.name))}`);
       const lists = await client.call("devices", { only: ["ndi", "games", "windows"] });
@@ -316,7 +306,6 @@ app.whenReady().then(async () => {
         layers: [...layers.filter((l) => l.source !== "screen"), { id: "L-words", source: "words", x: 1200, y: 700, w: 600, h: 200, fit: "contain" }],
         ...extra,
       });
-      await bothUp("after OBS's lists and settings");
       await client.call("setScene", scene(null));
       await sleep(1500);
       const plain = await canvasAt(144, 27);
@@ -335,20 +324,14 @@ app.whenReady().then(async () => {
       const live = await client.call("obsProps", { source: "bg", filter: "f1", set: { saturation: -1 } });
       await sleep(1000);
       if (live.settings.saturation !== -1 || !isGray(await canvasAt(144, 27))) return fail(`a setting changed in the panel didn't show: ${JSON.stringify(live.settings)}`);
-      await client.call("setScene", { canvas, sources, layers });
-      await sleep(500);
-      await bothUp("after OBS's text source and filters");
       // The fade: from the teal scene to a red one, then back; the scene is itself again after it.
       const red = { canvas, sources: [{ id: "red", kind: "color", color: "#e02020" }], layers: [{ id: "L-red", source: "red", x: 0, y: 0, w: 1920, h: 1080, fit: "fill" }], transition: { obsId: fade, ms: 600 } };
       await client.call("setScene", red);
       await sleep(1500);
       const after = await canvasAt(144, 27);
       if (!after || !near(after, [0xe0, 0x20, 0x20])) return fail(`after OBS's fade the scene is ${after}`);
-      await client.call("setScene", { canvas, sources, layers });
-      await sleep(500);
-      await bothUp("after one fade");
       // Again and again, some cut short by the next one: the way a streamer mashes scenes.
-      for (let i = 0; i < 6; i++) {
+      for (let i = 0; i < 20; i++) {
         await client.call("setScene", { ...scene(null), transition: { obsId: fade, ms: 600 } });
         await sleep(i % 2 ? 100 : 900);
         await client.call("setScene", red);
@@ -362,7 +345,6 @@ app.whenReady().then(async () => {
       if (errs.length) return fail(`everything OBS has: ${errs.join(" | ")}`);
       step("everything OBS has: its lists, its text source, a filter on, off and changed live, and scene switches with its fade");
       step(`load after them: ${load()}`);
-      await bothUp("after many fades");
     }
 
     // The vertical picture on the engine's second canvas: the main picture (with its overlay) in the middle box,
