@@ -167,7 +167,7 @@ export function describeProp(p) {
 
 /**
  * One setting by name, for as long as `fn` needs it. obs-studio-node's property objects point straight at the Properties
- * object they came from and don't keep it alive: once that one is collected, reading them takes the engine down. So it's
+ * object they came from and don't keep it alive: once that one is collected, reading them can take the engine down. So it's
  * held here (used again at the end) until `fn` is done.
  */
 export function withProp(properties, name, fn) {
@@ -181,7 +181,7 @@ export function withProp(properties, name, fn) {
 
 /**
  * Everything OBS says about a source's settings, in its order. Never property.next(): what it returns points at a copy of
- * the whole list that nothing holds (see withProp), and the engine crashed on it. Each one is made on the list held here.
+ * the whole list that nothing holds (see withProp), so it can be gone by the next read. Each one is made on the list held here.
  */
 export function describeProps(properties, max = 300) {
   const out = [];

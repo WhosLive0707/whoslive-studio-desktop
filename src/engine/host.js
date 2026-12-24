@@ -332,7 +332,12 @@ function obsCatalog() {
   return { ...st.catalog, plugins: st.plugins };
 }
 
-/** The live OBS object a settings panel is about, or a private one made just to read its settings (`temp`). */
+let looks = 0;
+/**
+ * The live OBS object a settings panel is about, or one made just to read its settings (`temp`). Never
+ * InputFactory.createPrivate: obs-studio-node 0.27 reads four values there that its engine side never sends, whatever is
+ * in memory past the end, and that took the engine down on some PCs.
+ */
 function obsTarget({ source, filter, type, obsId, settings }) {
   const osn = st.osn;
   const live = typeof source === "string" ? st.inputs.get(source) ?? st.parked.get(source)?.input : null;
@@ -343,10 +348,10 @@ function obsTarget({ source, filter, type, obsId, settings }) {
   }
   if (typeof obsId !== "string" || !OBS_ID.test(obsId)) return null;
   const clean = cleanSettings(settings, pathAllowed);
-  const name = `wl-look-${Date.now()}`;
+  const name = `wl-look-${++looks}`;
   if (type === "filter" && mayUseFilter(obsId)) return { o: osn.FilterFactory.create(obsId, name, clean), temp: true };
   if (type === "transition" && typesOf(osn.TransitionFactory).includes(obsId)) return { o: osn.TransitionFactory.createPrivate(obsId, name, clean), temp: true };
-  if (type === "source" && mayUseSource(obsId)) return { o: osn.InputFactory.createPrivate(obsId, name, clean), temp: true };
+  if (type === "source" && mayUseSource(obsId)) return { o: osn.InputFactory.create(obsId, name, clean), temp: true };
   return null;
 }
 
