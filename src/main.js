@@ -12,6 +12,7 @@ import { EARLY_IDLE_MS, idleEarly } from "./engine/early.js";
 import { OverlayFeed } from "./engine/overlayFeed.js";
 import { OutputWindow } from "./outputWindow.js";
 import { insideFolder } from "./engine/recording.js";
+import { dialogFilters, ObsExtras } from "./obsExtras.js";
 import { memoryReportOf, parseObsProcessCsv, scopedObsMemory } from "./obsMemory.js";
 import { watchQuiet } from "./studioPace.js";
 import { STUDIO_SELECTION_CSS } from "./selectionChrome.js";
@@ -67,8 +68,12 @@ const appLog = (event, fields) => (appLogFn ??= createAppLog(app.getPath(DATA_DI
 /** OBS's engine (libobs) for capture, encoding and streaming in the downloadable app: started at the app's launch
  *  (startEngineEarly), so it's up, or nearly, when Studio's page has loaded and asks for it. */
 let engine = null;
+/** The files the streamer picked for OBS sources, and their OBS plugins (obsExtras.js). */
+let extrasStore = null;
+const useExtras = () => extrasStore ??= new ObsExtras({ dir: app.getPath("userData"), engineDir: path.join(app.getPath("userData"), "engine") });
 const useEngine = () => engine ??= new EngineClient({
   version: app.getVersion(),
+  extras: () => useExtras().forEngine(),
   log: (stage, level, msg) => {
     if (stage === "priority") console.log(`[engine] ${msg}`);
     else if (level === "error") {
@@ -260,6 +265,8 @@ function setUpBridge() {
     if (!engineAvailable()) throw new Error("The engine isn't part of this install");
     // The output window's handle and size come from the app (engine:outputWindow), never from the page.
     if (type === "outputWindow") throw new Error("Not a Studio call");
+    // What the streamer picked comes from the app's dialog (engine:pickPath), never from the page.
+    if (type === "addPicked") throw new Error("Not a Studio call");
     const client = useEngine();
     client.setOwner(owner);
     const result = await client.call(String(type), type === "preview" ? client.previewArgs(owner, args ?? {}) : args ?? {});
@@ -278,6 +285,51 @@ function setUpBridge() {
       return { open: false };
     }
     return output.open(owner);
+  });
+  // A file or folder for an OBS source or filter: the app's own dialog, and only what's picked there may be opened.
+  ipcMain.handle("engine:pickPath", async (e, o) => {
+    const owner = sender(e);
+    if (!engineAvailable()) throw new Error("The engine isn't part of this install");
+    const parent = BrowserWindow.fromWebContents(owner) ?? win;
+    const folder = o?.folder === true, saveAs = o?.save === true && !folder;
+    const opts = { filters: folder ? [] : dialogFilters(o?.filter) };
+    const r = saveAs ? await dialog.showSaveDialog(parent, opts) : await dialog.showOpenDialog(parent, { ...opts, properties: [folder ? "openDirectory" : "openFile"] });
+    const file = saveAs ? r.filePath : r.filePaths?.[0];
+    if (r.canceled || !file) return null;
+    const kept = useExtras().addPicked(file, folder);
+    if (useEngine().proc) await useEngine().call("addPicked", { paths: [kept] });
+    return { path: file };
+  });
+  // The streamer's OBS plugins. A plugin is a program that runs on this PC, so turning one on is always asked here.
+  ipcMain.handle("engine:plugins", (e) => {
+    sender(e);
+    return engineAvailable() ? useExtras().list() : [];
+  });
+  ipcMain.handle("engine:pluginSet", async (e, id, on) => {
+    const owner = sender(e);
+    if (!engineAvailable()) throw new Error("The engine isn't part of this install");
+    const p = useExtras().list().find((x) => x.id === id);
+    if (!p) return { ok: false };
+    if (useEngine().streaming) return { ok: false, live: true };
+    if (on && !p.on) {
+      const parent = BrowserWindow.fromWebContents(owner) ?? win;
+      const r = await dialog.showMessageBox(parent, {
+        type: "question", title: "WhosLive Studio", message: `Use the plugin "${p.name}" in Studio?`,
+        detail: "Plugins are programs other people made, and they run on your PC. Only use ones you trust.\n\nStudio's preview restarts for a moment.",
+        buttons: ["Use plugin", "Cancel"], defaultId: 0, cancelId: 1, noLink: true,
+      });
+      if (r.response !== 0) return { ok: false, cancelled: true };
+    }
+    // Asked while a stream started meanwhile: nothing restarts under it.
+    if (useEngine().streaming) return { ok: false, live: true };
+    if (!useExtras().set(id, !!on)) return { ok: false };
+    appLog("plugin", { plugin: id, on: !!on });
+    return { ok: true, restart: true };
+  });
+  ipcMain.handle("engine:pluginFolder", (e) => {
+    sender(e);
+    void shell.openPath(useExtras().folder());
+    return true;
   });
   // Studio's overlays (chat, text, alerts, images...) for the engine's stream: where the overlay page connects, and
   // Studio's compositor messages for it. Trusted Studio page only.
