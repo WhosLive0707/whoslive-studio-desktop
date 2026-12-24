@@ -95,6 +95,8 @@ if (hello?.trusted) {
             // `filters` on any source and `transition` on a scene (docs/native-engine.md, "Everything OBS has").
             obs: true,
             virtualCamera: true,
+            // replay(): OBS's replay buffer on its own encoder, live or not; clip() saves it. Fires "clips" { ready, seconds }.
+            replay: true,
             // "ndi" sources; devices().ndi is null when NDI's runtime isn't installed.
             ndi: true,
             // restart(): a fresh engine without restarting the app (docs/native-engine.md, "Restart").
@@ -126,6 +128,8 @@ if (hello?.trusted) {
           },
           /** OBS's virtual camera. op: "status" | "install" | "start" | "stop". Answers { installed, on }. */
           virtualCamera: (op = "status") => engineCall("virtualCamera", { op }),
+          /** The replay buffer. op: "status" | "start" (seconds: 10-120) | "stop". Answers { on, seconds }. */
+          replay: (op = "status", seconds) => engineCall("replay", { op, ...(seconds ? { seconds } : {}) }),
           setScene: (scene) => engineCall("setScene", scene),
           /** The vertical picture's scene on the engine's second canvas (null takes it away). */
           setVerticalScene: (scene) => engineCall("setVerticalScene", scene ?? { off: true }),
