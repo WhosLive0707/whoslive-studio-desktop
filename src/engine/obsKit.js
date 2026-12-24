@@ -165,22 +165,44 @@ export function describeProp(p) {
   return out;
 }
 
-/** Everything OBS says about a source's settings, in its order. */
+/**
+ * One setting by name, for as long as `fn` needs it. obs-studio-node's property objects point straight at the Properties
+ * object they came from and don't keep it alive: once that one is collected, reading them takes the engine down. So it's
+ * held here (used again at the end) until `fn` is done.
+ */
+export function withProp(properties, name, fn) {
+  const p = properties?.get?.(name);
+  try {
+    return p ? fn(p) : undefined;
+  } finally {
+    properties?.count?.();
+  }
+}
+
+/**
+ * Everything OBS says about a source's settings, in its order. Never property.next(): what it returns points at a copy of
+ * the whole list that nothing holds (see withProp), and the engine crashed on it. Each one is made on the list held here.
+ */
 export function describeProps(properties, max = 300) {
   const out = [];
-  let p = null;
   try {
-    p = properties?.first?.() ?? null;
-  } catch {
-    return out;
-  }
-  for (let i = 0; p && i < max; i++) {
-    try {
+    const n = Number(properties?.count?.()) || 0;
+    const Prop = n ? properties.first()?.constructor : null;
+    // A kind of setting obs-studio-node can't read leaves a gap in the numbering.
+    for (let i = 0, seen = 0; Prop && seen < Math.min(n, max) && i < n + 50; i++) {
+      const p = new Prop(properties, i);
+      if (p.name === undefined) continue;
+      seen++;
       const one = describeProp(p);
       if (one) out.push(one);
-      p = p.is_last?.() ? null : p.next();
+    }
+  } catch {
+    /* what was read so far */
+  } finally {
+    try {
+      properties?.count?.();
     } catch {
-      break;
+      /* gone */
     }
   }
   return out;

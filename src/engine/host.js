@@ -16,7 +16,7 @@ import { materializeSource, winMediaDir } from "./mediaFiles.js";
 import { diffScene, emptyDiff, planScene } from "./scene.js";
 import { CLIP_NAME, CLIP_SECONDS, CLIPS_ON, RECORDING_FORMAT, RECORDING_MUXER, RECORDING_NAME, recordingError, recordingKbps, replaySeconds } from "./recording.js";
 import { ffmpegUnusable, RelayLink } from "./relay.js";
-import { catalog, cleanSettings, describeProps, mayUseFilter, mayUseSource, OBS_ID, offered, pathKey, versionOf } from "./obsKit.js";
+import { catalog, cleanSettings, describeProps, mayUseFilter, mayUseSource, OBS_ID, offered, pathKey, versionOf, withProp } from "./obsKit.js";
 import { loadError } from "./plugins.js";
 import { AUDIO_ONLY, MASK_ALPHA } from "./sources.js";
 import { circleInner, circleItem } from "./circleLayer.js";
@@ -367,7 +367,7 @@ function obsProps(args) {
         t.o.update(change);
         for (const name of Object.keys(change)) {
           try {
-            t.o.properties.get(name)?.modified?.();
+            withProp(t.o.properties, name, (p) => p.modified?.());
           } catch {
             /* a setting OBS has no field for */
           }
@@ -375,8 +375,7 @@ function obsProps(args) {
       }
     }
     if (typeof args.press === "string") {
-      const p = t.o.properties.get(args.press);
-      p?.buttonClicked?.(t.o);
+      withProp(t.o.properties, args.press, (p) => p.buttonClicked?.(t.o));
     }
     return { props: describeProps(t.o.properties), settings: { ...(t.o.settings ?? {}) } };
   } finally {
@@ -421,16 +420,19 @@ const STINGER_MS = 20_000;
 
 /**
  * What's on screen now as a scene of its own, showing the same sources (a camera opens once), each where it is. Item by
- * item: obs-studio-node's own scene copy comes back without the scene's methods.
+ * item: obs-studio-node's own scene copy comes back without the scene's methods. A private one, and dropCopy() takes its
+ * items out before letting go: OBS keeps a public scene itself (with every source in it) until it's removed, so a copy
+ * per switch piled up, and after a dozen the engine froze.
  */
 let copies = 0;
 function copyOfScene() {
-  const old = st.osn.SceneFactory.create(`wl-program-before-${++copies}`);
+  const old = { scene: st.osn.SceneFactory.createPrivate(`wl-program-before-${++copies}`), items: [] };
   for (const from of st.scene.getItems()) {
     const input = from.source;
     // The vertical picture and the preview's selection boxes live in the scene too, for their own canvas: not in the copy.
     if (!input || ["wl-vertical", "wl-selection-box", "wl-vertical-selection-box"].includes(input.name) || !from.visible) continue;
-    const to = old.add(input);
+    const to = old.scene.add(input);
+    old.items.push(to);
     try {
       to.video = st.ctx;
     } catch {
@@ -440,6 +442,17 @@ function copyOfScene() {
     to.visible = true;
   }
   return old;
+}
+
+/** The transition and the copy it ran from, gone from OBS. */
+function dropCopy(tr, old) {
+  for (const f of [() => tr?.release(), ...(old?.items ?? []).map((it) => () => it.remove()), () => old?.scene.release()]) {
+    try {
+      f();
+    } catch {
+      /* gone */
+    }
+  }
 }
 
 /**
@@ -456,17 +469,11 @@ function startTransition(t) {
   let old = null, tr = null;
   try {
     old = copyOfScene();
-    tr = osn.TransitionFactory.create(obsId, `wl-switch-${Date.now()}`, cleanSettings(t.settings, pathAllowed));
-    tr.set(old);
+    tr = osn.TransitionFactory.createPrivate(obsId, `wl-switch-${Date.now()}`, cleanSettings(t.settings, pathAllowed));
+    tr.set(old.scene);
   } catch (e) {
     log("transition", "error", `${obsId}: ${e?.message ?? e}`);
-    for (const x of [tr, old]) {
-      try {
-        x?.release();
-      } catch {
-        /* gone */
-      }
-    }
+    dropCopy(tr, old);
     return null;
   }
   const ms = Math.max(50, Math.min(20_000, Math.round(Number(t.ms)) || 300));
@@ -490,13 +497,7 @@ function endTransition() {
   } catch {
     /* going down */
   }
-  for (const x of [s.tr, s.old]) {
-    try {
-      x.release();
-    } catch {
-      /* gone */
-    }
-  }
+  dropCopy(s.tr, s.old);
 }
 
 /* ---------------- the overlay part (OBS's browser source, loaded on demand) ---------------- */
@@ -674,8 +675,7 @@ function devices(args) {
     let input = null;
     try {
       input = osn.InputFactory.create(type, `wl-enum-${type}-${Date.now()}`, {});
-      const p = input.properties.get(prop);
-      return (p?.details?.items ?? []).filter((i) => i.value !== "" && i.value !== undefined).map((i) => ({ id: String(i.value), name: String(i.name) }));
+      return (withProp(input.properties, prop, (p) => p.details?.items) ?? []).filter((i) => i.value !== "" && i.value !== undefined).map((i) => ({ id: String(i.value), name: String(i.name) }));
     } catch {
       return [];
     } finally {
