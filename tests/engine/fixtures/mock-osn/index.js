@@ -432,7 +432,8 @@ module.exports = {
       if (id === "browser_source" && fs.existsSync(path.join(workDir, "obs-plugins")) && !fs.existsSync(browserDll())) log.push(["cef-child-failed", name]);
       return new Input(id, name, s);
     },
-    createPrivate: (id, name, s) => new Input(id, name, s),
+    // The real one reads past the end of its engine's answer and can crash: never to be used.
+    createPrivate() { throw new Error("InputFactory.createPrivate isn't safe"); },
   },
   // OBS's module loader (osn-module.cpp): open is obs_open_module, initialize obs_init_module.
   ModuleFactory: {
