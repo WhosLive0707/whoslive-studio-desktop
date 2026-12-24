@@ -224,6 +224,7 @@ engine.capabilities = {
   ndi: true,             // NDI sources
   obs: true,             // every other source, filter and transition OBS or a plugin has (see "Everything OBS has")
   virtualCamera: true,   // virtualCamera("status" | "install" | "start" | "stop")
+  replay: true,          // replay("status" | "start" | "stop", seconds): the replay buffer, clip() saves it
   restart: true,         // restart(): a fresh engine without restarting the app (see below)
 }
 ```
@@ -306,6 +307,8 @@ setScene({ canvas, sources, layers, transition: { obsId: "fade_transition", ms: 
 - **Transitions** run on a copy of what's on screen, so cameras and games are never opened twice. A new switch ends the one running. The vertical picture cuts.
 
 **Plugins** (`src/engine/plugins.js`). `obs.plugins.list()` finds the OBS plugins already on this PC (OBS's own plugin folders, and Studio's `plugins` folder, opened with `obs.plugins.openFolder()`). None loads until the streamer turns it on: `obs.plugins.set(id, true)` makes the app ask them in its own dialog, then answers `{ ok, restart: true }`; call `engine.restart()` to load it. It's refused while live. A plugin that takes the engine down while loading is turned off before the next start, and says why in the list. A plugin made only for OBS's own window (docks, menus) can't work here, as Studio isn't OBS's window; it says so instead of loading.
+
+**Replay buffer** (`capabilities.replay`). `engine.replay("start", 30)` keeps the last 10 to 120 seconds of the main picture in memory, live or not, and `engine.clip()` saves them to the recordings folder. It has an encoder of its own, like Record, so it costs a second encode while it's on and Studio leaves it off until the streamer turns it on. It never shares anything with a stream: the older Clip (`capabilities.clips`) ran on the stream's encoder and could hang OBS when a stream dropped. A `clips` event says `{ ready, seconds, replay: true }` when it can save and `{ ready: false }` when it's off, including when OBS stopped it itself or the engine restarted.
 
 **Virtual camera** (`capabilities.virtualCamera`). `engine.virtualCamera(op)` answers `{ installed, on }`. `install` makes Windows ask for permission once. It shows the main picture, live or not, as a webcam in Zoom, Discord and so on.
 
