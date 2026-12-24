@@ -63,7 +63,8 @@ Studio (web page in the app)  --whosliveDesktop.engine-->  app main process (src
 | Call | What |
 |---|---|
 | `start()` | Starts OBS's engine. Returns `{ ready, encoders }`. |
-| `devices()` | `{ cameras, mics, speakers, monitors, windows, games, apps, encoders }`. Each device is `{ id, name }` with the names Windows uses. |
+| `devices()` | `{ cameras, mics, speakers, monitors, windows, games, ndi, apps, encoders }`. Each device is `{ id, name }` with the names Windows uses. `ndi` is null when NDI's runtime isn't installed. |
+| `devices(["games"])` | (`capabilities.liveLists`) Only the lists asked for: `games`, `windows`, `ndi`. Never looks at the cameras or mics, so a menu can refresh it while live. NDI finds sources over a second or two: ask again shortly after. |
 | `setScene(scene)` | Sends the whole active scene (debounce it). The engine only changes what changed. |
 | `setAudio({ [sourceId]: { volume, muted, monitor: "off"/"only"/"output", syncMs } })` | Mixer settings. |
 | `preview(rect, show)` | Shows OBS's preview over the tile. `rect` is in CSS pixels of the page. Hide it while menus or dialogs cover the tile. |
@@ -82,6 +83,7 @@ Studio (web page in the app)  --whosliveDesktop.engine-->  app main process (src
   sources: (
     | { id, kind: "display", monitor, cursor? }    // monitor: devices().monitors[].id
     | { id, kind: "window", window, cursor? }      // window: devices().windows[].id
+    | { id, kind: "ndi", name, audio?, lowBandwidth?, chroma?, mask? }  // (capabilities.ndi) name: devices().ndi[].id
     | { id, kind: "game", window? }                // no window: any full-screen game (OBS's game hook)
     | { id, kind: "camera", device, resolution?, fps?, audio? }  // cameras and capture cards; audio: use its sound
     | { id, kind: "mic", device }                  // mics and line-ins (a console's audio), raw like OBS
@@ -218,6 +220,10 @@ engine.capabilities = {
   record: true,          // Record: OBS records the main picture (see below)
   clips: false,          // Clip: off for now (see below)
   outputWindow: true,    // the vertical picture in its own window, for TikTok LIVE Studio (see below)
+  liveLists: true,       // devices(["games" | "windows" | "ndi"]): one list on its own, fine while live
+  ndi: true,             // NDI sources
+  obs: true,             // every other source, filter and transition OBS or a plugin has (see "Everything OBS has")
+  virtualCamera: true,   // virtualCamera("status" | "install" | "start" | "stop")
   restart: true,         // restart(): a fresh engine without restarting the app (see below)
 }
 ```
@@ -279,6 +285,29 @@ await engine.showFile(c.file);          // File Explorer on that file (only file
 - **Clip** saves the last 30 seconds of the main stream. It runs on the stream's own encoder (no second encode) from the moment the stream is open until it ends, so it exists only while live. Pressing it twice before the file is written gives one clip.
 - Events: `recording` `{ state: "started", encoder, startedAt }` and `{ state: "stopped", file, seconds, error? }` on every start and stop, including one OBS made on its own (a full disk, a failed encoder). Show the result from this event, not from `stop()`, so it shows once. A stop with nothing recording (the engine restarted after a crash) still sends one, with `file: ""`. After a `crashed` event, an app recording is over: what OBS wrote is in the folder. `clips` `{ ready: true, seconds: 30 }` when Clip can be used and `{ ready: false }` when it can't (the stream ended or reconnects).
 - A recording whose encoder fails says so in `error`, keeps what was recorded, and the next recording uses the next encoder. The stream keeps its own encoder choice.
+
+### Everything OBS has
+
+Studio's own source kinds stay as they are. On top of them, with `capabilities.obs`, Studio can use any source, filter and transition OBS ships or a plugin adds, and draw its settings itself.
+
+```js
+await engine.obs.catalog();   // { sources, filters, transitions: [{ id, name, video, audio }], plugins: [{ id, ok, error? }] }
+// A source Studio has no kind for. sound: true for one that only makes sound (it gets its own channel, like a mic).
+{ id, kind: "obs", obsId: "text_gdiplus_v3", settings: { text: "hi" }, sound?: true }
+// OBS filters, in order, on any source except Studio's overlay pages (mics too: compressor, noise gate, VST).
+{ id, kind: "camera", device, filters: [{ id: "f1", obsId: "color_filter_v2", on: true, settings: { saturation: -1 } }] }
+// A scene switch with one of OBS's transitions. Without it, a cut.
+setScene({ canvas, sources, layers, transition: { obsId: "fade_transition", ms: 300, settings? } })
+```
+
+- **Settings.** `obs.props({ source, filter? })` for a live one, or `obs.props({ type: "source" | "filter" | "transition", obsId, settings })` before it's added, answers `{ props, settings }`: OBS's own list of fields, to draw. Add `set: { name: value }` to change one (it shows at once, and OBS says which fields appear or go) or `press: name` for a button. Keep `settings` with the scene and send them every time.
+- **Files.** A page can never name a file. `obs.pick({ filter?, folder?, save? })` opens the app's own dialog and only what the streamer picks there (or a file OBS itself lists, like a VST it found) may be opened. Any other path in `settings` is dropped.
+- **Not offered:** sources Studio already has a kind for, and anything that runs a script or program (`mayUseSource`, `mayUseFilter` in `src/engine/obsKit.js`).
+- **Transitions** run on a copy of what's on screen, so cameras and games are never opened twice. A new switch ends the one running. The vertical picture cuts.
+
+**Plugins** (`src/engine/plugins.js`). `obs.plugins.list()` finds the OBS plugins already on this PC (OBS's own plugin folders, and Studio's `plugins` folder, opened with `obs.plugins.openFolder()`). None loads until the streamer turns it on: `obs.plugins.set(id, true)` makes the app ask them in its own dialog, then answers `{ ok, restart: true }`; call `engine.restart()` to load it. It's refused while live. A plugin that takes the engine down while loading is turned off before the next start, and says why in the list. A plugin made only for OBS's own window (docks, menus) can't work here, as Studio isn't OBS's window; it says so instead of loading.
+
+**Virtual camera** (`capabilities.virtualCamera`). `engine.virtualCamera(op)` answers `{ installed, on }`. `install` makes Windows ask for permission once. It shows the main picture, live or not, as a webcam in Zoom, Discord and so on.
 
 ### `outputWindow`
 
