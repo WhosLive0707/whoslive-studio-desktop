@@ -1,0 +1,118 @@
+{
+  "Name": "WhosLive Studio",
+  "Version": "1.0.0.0",
+  "Author": "WhosLive",
+  "Actions": [
+    {
+      "Name": "Switch Scene",
+      "UUID": "com.whoslive.streamdeck.switch-scene",
+      "Icon": "imgs/actions/switch-scene/icon",
+      "Tooltip": "Switch the active WhosLive Studio scene, including BRB.",
+      "PropertyInspectorPath": "ui/switch-scene.html",
+      "Controllers": ["Keypad"],
+      "States": [
+        {
+          "Image": "imgs/actions/switch-scene/key",
+          "TitleAlignment": "middle"
+        }
+      ]
+    },
+    {
+      "Name": "Toggle Mic Mute",
+      "UUID": "com.whoslive.streamdeck.toggle-mic",
+      "Icon": "imgs/actions/toggle-mic/icon",
+      "Tooltip": "Mute or unmute the WhosLive Studio microphone.",
+      "Controllers": ["Keypad"],
+      "States": [
+        {
+          "Image": "imgs/actions/toggle-mic/key",
+          "TitleAlignment": "middle"
+        },
+        {
+          "Image": "imgs/actions/toggle-mic-muted/key",
+          "TitleAlignment": "middle"
+        }
+      ]
+    },
+    {
+      "Name": "Toggle Desktop Audio Mute",
+      "UUID": "com.whoslive.streamdeck.toggle-desktop",
+      "Icon": "imgs/actions/toggle-desktop/icon",
+      "Tooltip": "Mute or unmute WhosLive Studio desktop audio.",
+      "Controllers": ["Keypad"],
+      "States": [
+        {
+          "Image": "imgs/actions/toggle-desktop/key",
+          "TitleAlignment": "middle"
+        },
+        {
+          "Image": "imgs/actions/toggle-desktop-muted/key",
+          "TitleAlignment": "middle"
+        }
+      ]
+    },
+    {
+      "Name": "Start/Stop Recording",
+      "UUID": "com.whoslive.streamdeck.toggle-record",
+      "Icon": "imgs/actions/toggle-record/icon",
+      "Tooltip": "Start or stop a WhosLive Studio recording.",
+      "Controllers": ["Keypad"],
+      "States": [
+        {
+          "Image": "imgs/actions/toggle-record/key",
+          "TitleAlignment": "middle"
+        },
+        {
+          "Image": "imgs/actions/toggle-record-on/key",
+          "TitleAlignment": "middle"
+        }
+      ]
+    },
+    {
+      "Name": "Save Clip",
+      "UUID": "com.whoslive.streamdeck.save-clip",
+      "Icon": "imgs/actions/save-clip/icon",
+      "Tooltip": "Save a clip of the live WhosLive Studio stream.",
+      "Controllers": ["Keypad"],
+      "States": [
+        {
+          "Image": "imgs/actions/save-clip/key",
+          "TitleAlignment": "middle"
+        }
+      ]
+    },
+    {
+      "Name": "Open Recordings Folder",
+      "UUID": "com.whoslive.streamdeck.open-recordings",
+      "Icon": "imgs/actions/open-folder/icon",
+      "Tooltip": "Open Videos\\WhosLive Studio in File Explorer.",
+      "Controllers": ["Keypad"],
+      "States": [
+        {
+          "Image": "imgs/actions/open-folder/key",
+          "TitleAlignment": "middle"
+        }
+      ]
+    }
+  ],
+  "Category": "WhosLive Studio",
+  "CategoryIcon": "imgs/plugin/category-icon",
+  "CodePath": "bin/plugin.js",
+  "Description": "Official free Stream Deck plugin for WhosLive Studio: switch scenes, mute, record, clip, and open the recordings folder.",
+  "Icon": "imgs/plugin/marketplace",
+  "SDKVersion": 2,
+  "Software": {
+    "MinimumVersion": "7.1"
+  },
+  "OS": [
+    {
+      "Platform": "windows",
+      "MinimumVersion": "10"
+    }
+  ],
+  "Nodejs": {
+    "Version": "20",
+    "Debug": "enabled"
+  },
+  "UUID": "com.whoslive.streamdeck"
+}

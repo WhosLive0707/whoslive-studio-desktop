@@ -83,3 +83,11 @@ test("only changed settings are sent", () => {
   assert.equal(changedSettings({ a: 1, b: "x" }, { a: 1, b: "x" }), null);
   assert.deepEqual(changedSettings({ a: 1, b: "x" }, { a: 2, b: "x" }), { a: 2 });
 });
+
+test("an NDI source: its name, full quality, its sound on; no name, no source", () => {
+  const i = toInput({ id: "n", kind: "ndi", name: "GAMING-PC (OBS)" });
+  assert.equal(i.obsId, "ndi_source");
+  assert.deepEqual(i.settings, { ndi_source_name: "GAMING-PC (OBS)", ndi_behavior: 0, ndi_bw_mode: 0, ndi_recv_hw_accel: true, ndi_audio: true });
+  assert.equal(toInput({ id: "n", kind: "ndi", name: "X", audio: false }).settings.ndi_audio, false);
+  assert.equal(toInput({ id: "n", kind: "ndi", name: "" }), null);
+});

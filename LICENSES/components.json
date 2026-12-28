@@ -122,6 +122,22 @@
       ]
     },
     {
+      "id": "obs-ndi",
+      "name": "obs-ndi (Streamlabs)",
+      "version": "in OBS 32.1.1sl24",
+      "license": "GPL-2.0-or-later",
+      "licenseNote": "loads NDI's own runtime only when the streamer has installed it; nothing of NDI's is shipped. NDI is a registered trademark of Vizrt NDI AB (https://ndi.video)",
+      "inside": "obs-studio",
+      "files": [
+        "obs-plugins/64bit/obs-ndi.dll",
+        "data/obs-plugins/obs-ndi/*"
+      ],
+      "usedIn": "NDI sources",
+      "licenseUrls": [
+        "https://raw.githubusercontent.com/streamlabs/obs-ndi/streamlabs/LICENSE"
+      ]
+    },
+    {
       "id": "w32-pthreads",
       "name": "pthreads-win32 (w32-pthreads)",
       "version": "in OBS 32.1.1sl24",
@@ -770,6 +786,6 @@
     }
   ],
   "notBundled": [
-    "The OBS plugins Studio doesn't use are removed from the engine before packaging (UNUSED in scripts/fetch-osn.mjs): VST, NDI, Spout, OpenVR, DeckLink, VLC, NVIDIA effects, WebRTC/WHIP, mediasoup, motion transition and CoreAudio AAC."
+    "The OBS plugins Studio doesn't use are removed from the engine before packaging (UNUSED in scripts/fetch-osn.mjs): VST, Spout, OpenVR, DeckLink, VLC, NVIDIA effects, WebRTC/WHIP, mediasoup, motion transition and CoreAudio AAC."
   ]
 }

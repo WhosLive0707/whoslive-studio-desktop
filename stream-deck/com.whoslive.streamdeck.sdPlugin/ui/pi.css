@@ -1,0 +1,41 @@
+:root {
+  color-scheme: dark;
+  font-family: "Segoe UI", sans-serif;
+  font-size: 12px;
+}
+html, body {
+  margin: 0;
+  padding: 0;
+  background: #2d2d2d;
+  color: #d8d8d8;
+}
+.row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 10px;
+}
+label {
+  width: 72px;
+  flex: none;
+  color: #9a9a9a;
+}
+select, button {
+  flex: 1;
+  min-width: 0;
+  background: #3d3d3d;
+  color: #f2f2f2;
+  border: 1px solid #4f4f4f;
+  border-radius: 4px;
+  padding: 6px 8px;
+}
+button {
+  cursor: pointer;
+}
+.hint, .warn {
+  margin: 4px 10px 10px 90px;
+  line-height: 1.35;
+}
+.hint { color: #9a9a9a; }
+.warn { color: #ffb020; }
+.hidden { display: none; }

@@ -8,6 +8,48 @@ if (hello?.trusted) {
   });
   const shortcutFns = new Map();
   ipcRenderer.on("shortcut:press", (_e, accel) => shortcutFns.get(accel)?.());
+  const hotkeyFns = new Set();
+  ipcRenderer.on("hotkeys:press", (_e, id) => {
+    for (const f of hotkeyFns) f(id);
+  });
+  let sceneSwitchFn = null;
+  let controlActionFn = null;
+  const reply = (channel, requestId, result, fallback) => {
+    const body = result && typeof result === "object" ? result : fallback;
+    ipcRenderer.send(channel, {
+      requestId,
+      ok: body.ok === true,
+      active: body.active === undefined ? undefined : body.active,
+      state: body.state && typeof body.state === "object" ? body.state : undefined,
+      error: typeof body.error === "string" ? body.error : body.ok === true ? undefined : fallback.error,
+    });
+  };
+  ipcRenderer.on("desktop:scene-switch", (_e, msg) => {
+    const requestId = typeof msg?.requestId === "string" ? msg.requestId : "";
+    const sceneId = typeof msg?.sceneId === "string" ? msg.sceneId : "";
+    if (!requestId) return;
+    if (typeof sceneSwitchFn !== "function") {
+      reply("desktop:scene-switch-result", requestId, { ok: false, error: "Studio is not ready" }, { ok: false, error: "Studio is not ready" });
+      return;
+    }
+    Promise.resolve()
+      .then(() => sceneSwitchFn(sceneId))
+      .then((result) => reply("desktop:scene-switch-result", requestId, result, { ok: false, error: "Scene switch failed" }))
+      .catch((err) => reply("desktop:scene-switch-result", requestId, { ok: false, error: String(err?.message ?? err) }, { ok: false, error: "Scene switch failed" }));
+  });
+  ipcRenderer.on("desktop:control-action", (_e, msg) => {
+    const requestId = typeof msg?.requestId === "string" ? msg.requestId : "";
+    const action = typeof msg?.action === "string" ? msg.action : "";
+    if (!requestId) return;
+    if (typeof controlActionFn !== "function") {
+      reply("desktop:control-action-result", requestId, { ok: false, error: "Studio is not ready" }, { ok: false, error: "Studio is not ready" });
+      return;
+    }
+    Promise.resolve()
+      .then(() => controlActionFn(action))
+      .then((result) => reply("desktop:control-action-result", requestId, result, { ok: false, error: "Control action failed" }))
+      .catch((err) => reply("desktop:control-action-result", requestId, { ok: false, error: String(err?.message ?? err) }, { ok: false, error: "Control action failed" }));
+  });
   let menuFn = null;
   const engineFns = new Set();
   ipcRenderer.on("engine:event", (_e, name, data) => {
@@ -49,6 +91,36 @@ if (hello?.trusted) {
       ipcRenderer.send("desktop:menu-items", Array.isArray(actions) ? actions.filter((a) => typeof a === "string") : []);
     },
     openExternal: (url) => ipcRenderer.send("desktop:open-external", url),
+    /** Stream Deck scene list. register({ scenes: [{ id, name }], active }) whenever the list or the live scene
+     *  changes, including BRB. onSwitch(handler): handler(sceneId) applies the scene and returns (or resolves to)
+     *  { ok, active?, error? }. The app waits for that confirmation before Stream Deck's key succeeds. */
+    scenes: {
+      register: (data) => ipcRenderer.invoke("desktop:scenes-register", data ?? {}),
+      onSwitch: (fn) => {
+        sceneSwitchFn = typeof fn === "function" ? fn : null;
+        void ipcRenderer.invoke("desktop:scenes-armed", !!sceneSwitchFn);
+        return () => {
+          if (sceneSwitchFn !== fn) return;
+          sceneSwitchFn = null;
+          void ipcRenderer.invoke("desktop:scenes-armed", false);
+        };
+      }
+    },
+    /** Stream Deck controls. register({ micMuted, desktopMuted, recording, live }) whenever those change.
+     *  onAction(handler): handler(action) applies toggle_mic_mute, toggle_desktop_mute, toggle_record or save_clip
+     *  and returns (or resolves to) { ok, state?, error? }. */
+    controls: {
+      register: (data) => ipcRenderer.invoke("desktop:controls-register", data ?? {}),
+      onAction: (fn) => {
+        controlActionFn = typeof fn === "function" ? fn : null;
+        void ipcRenderer.invoke("desktop:controls-armed", !!controlActionFn);
+        return () => {
+          if (controlActionFn !== fn) return;
+          controlActionFn = null;
+          void ipcRenderer.invoke("desktop:controls-armed", false);
+        };
+      }
+    },
     /** Memory (MB) of the app's processes and, on Windows, OBS's and its browser pages: Studio's resource samples. */
     memory: () => ipcRenderer.invoke("desktop:memory"),
     /** Google sign-in's hand-back: the browser returns the approval through this app's URL scheme, and onReturn gets
@@ -89,6 +161,16 @@ if (hello?.trusted) {
             // Clip is off (engine/host.js CLIPS_ON): its replay buffer could freeze the engine when the stream's link dropped.
             clips: false,
             outputWindow: true,
+            // devices(["games"]): one list on its own, without looking at every camera and mic, so it's fine while live.
+            liveLists: true,
+            // engine.obs: every other source, filter and transition OBS or a plugin has, with settings Studio can draw;
+            // `filters` on any source and `transition` on a scene (docs/native-engine.md, "Everything OBS has").
+            obs: true,
+            virtualCamera: true,
+            // replay(): OBS's replay buffer on its own encoder, live or not; clip() saves it. Fires "clips" { ready, seconds }.
+            replay: true,
+            // "ndi" sources; devices().ndi is null when NDI's runtime isn't installed.
+            ndi: true,
             // restart(): a fresh engine without restarting the app (docs/native-engine.md, "Restart").
             restart: true,
           },
@@ -98,7 +180,28 @@ if (hello?.trusted) {
           /** A fresh engine (OBS and its host), as restarting the app would give. Studio sends its scene, sound and
            *  preview again afterwards, as after "crashed". */
           restart: () => engineCall("restart"),
-          devices: () => engineCall("devices"),
+          /** Everything there is to pick; only (capabilities.liveLists): just "games", "windows" or "ndi", fine while live. */
+          devices: (only) => engineCall("devices", Array.isArray(only) ? { only: only.map(String) } : undefined),
+          /** Everything else OBS has. Files and plugins only ever come from the app's own dialogs. */
+          obs: {
+            /** { sources, filters, transitions: [{ id, name, video, audio }], plugins: [{ id, ok, error? }] } */
+            catalog: () => engineCall("obsCatalog"),
+            /** { source, filter? } (a live one) or { type: "source" | "filter" | "transition", obsId, settings }, with
+             *  set: { name: value } or press: name. Answers { props, settings }. */
+            props: (o) => engineCall("obsProps", o),
+            /** The app's file dialog: { path } or null. o: { folder?, save?, filter? (OBS's), current? } */
+            pick: (o) => ipcRenderer.invoke("engine:pickPath", o),
+            plugins: {
+              list: () => ipcRenderer.invoke("engine:plugins"),
+              /** Turns one on (the app asks the streamer first) or off. The engine restarts to load it. */
+              set: (id, on) => ipcRenderer.invoke("engine:pluginSet", id, !!on),
+              openFolder: () => ipcRenderer.invoke("engine:pluginFolder"),
+            },
+          },
+          /** OBS's virtual camera. op: "status" | "install" | "start" | "stop". Answers { installed, on }. */
+          virtualCamera: (op = "status") => engineCall("virtualCamera", { op }),
+          /** The replay buffer. op: "status" | "start" (seconds: 10-120) | "stop". Answers { on, seconds }. */
+          replay: (op = "status", seconds) => engineCall("replay", { op, ...(seconds ? { seconds } : {}) }),
           setScene: (scene) => engineCall("setScene", scene),
           /** The vertical picture's scene on the engine's second canvas (null takes it away). */
           setVerticalScene: (scene) => engineCall("setVerticalScene", scene ?? { off: true }),
@@ -152,6 +255,16 @@ if (hello?.trusted) {
           }
         }
       : null,
+    /** Studio's hotkeys while another app is in front: set({ id, code, alt, ctrl, shift, meta }[]) replaces them all and
+     *  answers { refused: ids }; on(fn) gets the id of the one pressed. Never pressed while Studio itself is in front. */
+    hotkeys: {
+      set: (keys) => ipcRenderer.invoke("hotkeys:set", keys),
+      on: (fn) => {
+        if (typeof fn !== "function") return () => void 0;
+        hotkeyFns.add(fn);
+        return () => void hotkeyFns.delete(fn);
+      }
+    },
     /** Global shortcuts (the agent's talk key while a game has focus). register resolves false when the key is
      *  taken by another app or isn't one Electron knows. */
     shortcuts: {

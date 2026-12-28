@@ -27,11 +27,11 @@ export function cleanCanvas(c) {
 }
 
 /** Studio's scene, checked and turned into OBS inputs and layers (bottom to top). */
-export function planScene(scene) {
+export function planScene(scene, allowed) {
   const canvas = cleanCanvas(scene?.canvas);
   const inputs = new Map();
   for (const s of Array.isArray(scene?.sources) ? scene.sources.slice(0, MAX_SOURCES) : []) {
-    const input = toInput(s, canvas);
+    const input = toInput(s, canvas, allowed);
     if (input && !inputs.has(input.id)) inputs.set(input.id, input);
   }
   const layers = [];
