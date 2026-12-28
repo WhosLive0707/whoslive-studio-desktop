@@ -28,6 +28,8 @@ import { UpdateBanner } from "./updateBanner.js";
 import { AppUpdates } from "./updates.js";
 import { createAppLog } from "./appLog.js";
 import { createHotkeys } from "./hotkeys.js";
+import { StreamDeckBridge, streamDeckPort } from "./streamDeckBridge.js";
+import { createStreamDeckHub } from "./streamDeckHub.js";
 
 const DIST = __dirname;
 const ICON = path.join(DIST, "icon.png");
@@ -152,6 +154,20 @@ const hotkeys = createHotkeys({
   focused: () => BrowserWindow.getFocusedWindow() !== null,
   busy: (a) => [...shortcuts.keys()].some((k) => electronAccel(k) === a),
 });
+/** Stream Deck talks to a loopback HTTP bridge; Studio confirms each scene switch and control action. */
+let streamDeckBridge = null;
+const streamDeck = createStreamDeckHub({
+  sendSwitch: (payload) => {
+    if (!win || win.isDestroyed() || !isTrusted(win.webContents.getURL())) return false;
+    win.webContents.send("desktop:scene-switch", payload);
+    return true;
+  },
+  sendAction: (payload) => {
+    if (!win || win.isDestroyed() || !isTrusted(win.webContents.getURL())) return false;
+    win.webContents.send("desktop:control-action", payload);
+    return true;
+  },
+});
 const menuItems = new Map();
 if (!app.requestSingleInstanceLock()) app.quit();
 app.on("second-instance", (_e, argv) => {
@@ -258,7 +274,45 @@ function sender(e) {
 function setUpBridge() {
   ipcMain.on("desktop:hello", (e) => {
     const ok = isTrusted(e.senderFrame?.url);
-    e.returnValue = { trusted: ok, version: app.getVersion(), platform: process.platform, engine: engineAvailable(), signIn: ok && schemeReady ? SCHEME : null };
+    e.returnValue = { trusted: ok, version: app.getVersion(), platform: process.platform, engine: engineAvailable(), signIn: ok && schemeReady ? SCHEME : null, streamDeck: ok };
+  });
+  ipcMain.handle("desktop:scenes-register", (e, data) => {
+    const owner = sender(e);
+    return streamDeck.registerScenes(owner, data ?? {});
+  });
+  ipcMain.handle("desktop:scenes-armed", (e, on) => {
+    const owner = sender(e);
+    if (on) streamDeck.armSwitch(owner);
+    else streamDeck.disarmSwitch(owner);
+    return true;
+  });
+  ipcMain.on("desktop:scene-switch-result", (e, payload) => {
+    let owner;
+    try {
+      owner = sender(e);
+    } catch {
+      return;
+    }
+    streamDeck.confirmSwitch(owner, payload?.requestId, payload);
+  });
+  ipcMain.handle("desktop:controls-register", (e, data) => {
+    const owner = sender(e);
+    return streamDeck.registerControls(owner, data ?? {});
+  });
+  ipcMain.handle("desktop:controls-armed", (e, on) => {
+    const owner = sender(e);
+    if (on) streamDeck.armAction(owner);
+    else streamDeck.disarmAction(owner);
+    return true;
+  });
+  ipcMain.on("desktop:control-action-result", (e, payload) => {
+    let owner;
+    try {
+      owner = sender(e);
+    } catch {
+      return;
+    }
+    streamDeck.confirmAction(owner, payload?.requestId, payload);
   });
   ipcMain.handle("bs:open", (e, o) => {
     const owner = sender(e);
@@ -570,6 +624,7 @@ function watch(wc) {
     sources.closeAllFor(wc);
     dropShortcuts(wc);
     hotkeys.drop(wc);
+    streamDeck.drop(wc);
     if (menuItems.delete(wc)) buildMenu();
   });
   wc.on("did-start-navigation", (d) => {
@@ -577,6 +632,7 @@ function watch(wc) {
     sources.closeAllFor(wc);
     dropShortcuts(wc);
     hotkeys.drop(wc);
+    streamDeck.drop(wc);
     if (menuItems.delete(wc)) buildMenu();
   });
 }
@@ -832,6 +888,20 @@ app.whenReady().then(() => {
   setUpSession();
   registerScheme();
   setUpBridge();
+  streamDeckBridge = new StreamDeckBridge({
+    dataDir: app.getPath("userData"),
+    port: streamDeckPort(CHANNEL.appId),
+    log: (event, fields) => {
+      if (event === "streamdeck-listen") console.log(`[streamdeck] listening on 127.0.0.1:${fields.port}`);
+      else console.error(`[streamdeck] ${event}`, fields ?? {});
+      appLog(event, fields);
+    },
+    getScenes: () => streamDeck.snapshotScenes(),
+    getControls: () => streamDeck.snapshotControls(),
+    switchScene: (id) => streamDeck.switchScene(id),
+    runAction: (action) => streamDeck.runAction(action),
+  });
+  void streamDeckBridge.start();
   if (app.isPackaged || process.env.WL_UPDATES_TEST) {
     if (!app.isPackaged) autoUpdater.forceDevUpdateConfig = true;
     updates = new AppUpdates({
@@ -901,6 +971,7 @@ app.on("before-quit", (e) => {
 for (const name of ["browser-window-focus", "browser-window-blur"]) app.on(name, () => setTimeout(() => hotkeys.sync(), 0));
 app.on("will-quit", () => {
   globalShortcut.unregisterAll();
+  void streamDeckBridge?.stop();
   void engine?.stop();
   overlayFeed?.stop();
 });

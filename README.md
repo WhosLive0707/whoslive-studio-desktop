@@ -31,6 +31,17 @@ the system only while another app is in front, so they work in a game and never 
 Studio registers the agent's talk key with the app (`shortcuts.register` in `src/preload.js`) so it works while a game
 has focus. A key another app already holds isn't taken from it, and a page's keys are let go when it reloads or closes.
 
+## Stream Deck
+
+The official free Stream Deck plugin switches scenes (including BRB), mutes mic and desktop audio, starts or stops
+recording, saves a clip, and opens `Videos\WhosLive Studio`. The desktop app listens on loopback (`48127` prod,
+`48128` Beta) and writes a per-user token to `streamdeck.json`. Studio confirms each switch and action through
+`whosliveDesktop.scenes` and `whosliveDesktop.controls` (`docs/stream-deck.md`).
+
+```
+npm run streamdeck:pack    # release/com.whoslive.streamdeck.streamDeckPlugin
+```
+
 ## Building
 
 ```

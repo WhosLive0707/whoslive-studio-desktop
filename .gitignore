@@ -4,3 +4,6 @@ release/
 vendor/
 sources/
 .engine-signed/
+stream-deck/**/bin/
+stream-deck/**/logs/
+*.streamDeckPlugin

@@ -12,6 +12,44 @@ if (hello?.trusted) {
   ipcRenderer.on("hotkeys:press", (_e, id) => {
     for (const f of hotkeyFns) f(id);
   });
+  let sceneSwitchFn = null;
+  let controlActionFn = null;
+  const reply = (channel, requestId, result, fallback) => {
+    const body = result && typeof result === "object" ? result : fallback;
+    ipcRenderer.send(channel, {
+      requestId,
+      ok: body.ok === true,
+      active: body.active === undefined ? undefined : body.active,
+      state: body.state && typeof body.state === "object" ? body.state : undefined,
+      error: typeof body.error === "string" ? body.error : body.ok === true ? undefined : fallback.error,
+    });
+  };
+  ipcRenderer.on("desktop:scene-switch", (_e, msg) => {
+    const requestId = typeof msg?.requestId === "string" ? msg.requestId : "";
+    const sceneId = typeof msg?.sceneId === "string" ? msg.sceneId : "";
+    if (!requestId) return;
+    if (typeof sceneSwitchFn !== "function") {
+      reply("desktop:scene-switch-result", requestId, { ok: false, error: "Studio is not ready" }, { ok: false, error: "Studio is not ready" });
+      return;
+    }
+    Promise.resolve()
+      .then(() => sceneSwitchFn(sceneId))
+      .then((result) => reply("desktop:scene-switch-result", requestId, result, { ok: false, error: "Scene switch failed" }))
+      .catch((err) => reply("desktop:scene-switch-result", requestId, { ok: false, error: String(err?.message ?? err) }, { ok: false, error: "Scene switch failed" }));
+  });
+  ipcRenderer.on("desktop:control-action", (_e, msg) => {
+    const requestId = typeof msg?.requestId === "string" ? msg.requestId : "";
+    const action = typeof msg?.action === "string" ? msg.action : "";
+    if (!requestId) return;
+    if (typeof controlActionFn !== "function") {
+      reply("desktop:control-action-result", requestId, { ok: false, error: "Studio is not ready" }, { ok: false, error: "Studio is not ready" });
+      return;
+    }
+    Promise.resolve()
+      .then(() => controlActionFn(action))
+      .then((result) => reply("desktop:control-action-result", requestId, result, { ok: false, error: "Control action failed" }))
+      .catch((err) => reply("desktop:control-action-result", requestId, { ok: false, error: String(err?.message ?? err) }, { ok: false, error: "Control action failed" }));
+  });
   let menuFn = null;
   const engineFns = new Set();
   ipcRenderer.on("engine:event", (_e, name, data) => {
@@ -53,6 +91,36 @@ if (hello?.trusted) {
       ipcRenderer.send("desktop:menu-items", Array.isArray(actions) ? actions.filter((a) => typeof a === "string") : []);
     },
     openExternal: (url) => ipcRenderer.send("desktop:open-external", url),
+    /** Stream Deck scene list. register({ scenes: [{ id, name }], active }) whenever the list or the live scene
+     *  changes, including BRB. onSwitch(handler): handler(sceneId) applies the scene and returns (or resolves to)
+     *  { ok, active?, error? }. The app waits for that confirmation before Stream Deck's key succeeds. */
+    scenes: {
+      register: (data) => ipcRenderer.invoke("desktop:scenes-register", data ?? {}),
+      onSwitch: (fn) => {
+        sceneSwitchFn = typeof fn === "function" ? fn : null;
+        void ipcRenderer.invoke("desktop:scenes-armed", !!sceneSwitchFn);
+        return () => {
+          if (sceneSwitchFn !== fn) return;
+          sceneSwitchFn = null;
+          void ipcRenderer.invoke("desktop:scenes-armed", false);
+        };
+      }
+    },
+    /** Stream Deck controls. register({ micMuted, desktopMuted, recording, live }) whenever those change.
+     *  onAction(handler): handler(action) applies toggle_mic_mute, toggle_desktop_mute, toggle_record or save_clip
+     *  and returns (or resolves to) { ok, state?, error? }. */
+    controls: {
+      register: (data) => ipcRenderer.invoke("desktop:controls-register", data ?? {}),
+      onAction: (fn) => {
+        controlActionFn = typeof fn === "function" ? fn : null;
+        void ipcRenderer.invoke("desktop:controls-armed", !!controlActionFn);
+        return () => {
+          if (controlActionFn !== fn) return;
+          controlActionFn = null;
+          void ipcRenderer.invoke("desktop:controls-armed", false);
+        };
+      }
+    },
     /** Memory (MB) of the app's processes and, on Windows, OBS's and its browser pages: Studio's resource samples. */
     memory: () => ipcRenderer.invoke("desktop:memory"),
     /** Google sign-in's hand-back: the browser returns the approval through this app's URL scheme, and onReturn gets
