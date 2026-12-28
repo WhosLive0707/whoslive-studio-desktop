@@ -1,0 +1,23 @@
+<!doctype html>
+<html>
+  <head>
+    <title>Switch WhosLive Scene</title>
+    <meta charset="utf-8" />
+    <link rel="stylesheet" href="pi.css" />
+  </head>
+  <body>
+    <div class="row">
+      <label for="scenes">Scene</label>
+      <select id="scenes" aria-label="Available scenes">
+        <option value="">Open WhosLive Studio to load scenes</option>
+      </select>
+    </div>
+    <div class="row">
+      <label></label>
+      <button id="refresh" type="button">Refresh scenes</button>
+    </div>
+    <p id="hint" class="hint">The scene shown here is saved on this key, including the one already selected.</p>
+    <p id="warn" class="warn hidden">That scene is no longer in Studio. Pick another scene.</p>
+    <script src="switch-scene.js"></script>
+  </body>
+</html>

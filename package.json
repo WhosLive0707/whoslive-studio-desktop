@@ -12,7 +12,10 @@
     "start": "node build.mjs && electron .",
     "predist": "install-electron",
     "dist": "node build.mjs && electron-builder --config electron-builder.config.cjs --win --publish never",
-    "test": "node --test tests/engine/*.test.mjs tests/app/*.test.mjs"
+    "test": "node --test tests/engine/*.test.mjs tests/app/*.test.mjs",
+    "streamdeck:icons": "node scripts/generate-streamdeck-icons.mjs",
+    "streamdeck:build": "node scripts/pack-streamdeck.mjs --validate-only",
+    "streamdeck:pack": "node scripts/pack-streamdeck.mjs"
   },
   "devDependencies": {
     "electron": "44.4.5",

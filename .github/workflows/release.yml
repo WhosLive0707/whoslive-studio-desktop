@@ -33,6 +33,10 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: Unit tests
+        run: npm test
+      - name: Pack the Stream Deck plugin
+        run: npm run streamdeck:pack
 
       - name: Pick the version
         id: v
@@ -167,7 +171,7 @@ jobs:
           notes="Download WhosLive-Studio-Setup.exe below, run it, and Studio installs and opens. Installed copies update themselves.
 
           WhosLive Studio is free software under the GNU GPL, version 3 or later, without any warranty. Source: whoslive-studio-desktop-$V-source.tar.gz below is this build's app; engine-sources-$osn.tar.gz is the complete source of OBS's engine, FFmpeg, x264 and the other components it ships. Licenses and notices: the LICENSES folder next to the app, or Help, Open-source licenses."
-          gh release create "v$V" release/WhosLive-Studio-Setup.exe release/WhosLive-Studio-Setup.exe.blockmap release/latest.yml "sources/engine-sources-$osn.tar.gz" "sources/whoslive-studio-desktop-$V-source.tar.gz" \
+          gh release create "v$V" release/WhosLive-Studio-Setup.exe release/WhosLive-Studio-Setup.exe.blockmap release/latest.yml release/com.whoslive.streamdeck.streamDeckPlugin "sources/engine-sources-$osn.tar.gz" "sources/whoslive-studio-desktop-$V-source.tar.gz" \
             --target "$GITHUB_SHA" --title "WhosLive Studio $V" --latest --notes "$notes"
 
       # The installer goes up before latest.yml, so the feed never names a file that isn't there yet.
@@ -182,7 +186,7 @@ jobs:
           WhosLive Studio is free software under the GNU GPL, version 3 or later, without any warranty. Source: whoslive-studio-desktop-source.tar.gz below is this build's app ($GITHUB_SHA); engine-sources-$osn.tar.gz is the complete source of OBS's engine, FFmpeg, x264 and the other components it ships."
           gh release view dev >/dev/null 2>&1 || gh release create dev --prerelease --target "$GITHUB_SHA" --title "WhosLive Studio Beta" --notes "$notes"
           gh release edit dev --prerelease --title "WhosLive Studio Beta" --notes "$notes"
-          gh release upload dev release/WhosLive-Studio-Beta-Setup.exe release/WhosLive-Studio-Beta-Setup.exe.blockmap --clobber
+          gh release upload dev release/WhosLive-Studio-Beta-Setup.exe release/WhosLive-Studio-Beta-Setup.exe.blockmap release/com.whoslive.streamdeck.streamDeckPlugin --clobber
           cp "sources/whoslive-studio-desktop-$V-source.tar.gz" sources/whoslive-studio-desktop-source.tar.gz
           gh release upload dev "sources/engine-sources-$osn.tar.gz" sources/whoslive-studio-desktop-source.tar.gz --clobber
           gh release upload dev release/latest.yml --clobber
