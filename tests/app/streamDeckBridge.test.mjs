@@ -47,6 +47,7 @@ async function withBridge(t, extra = {}) {
     getControls: () => hub.snapshotControls(),
     switchScene: (id) => hub.switchScene(id),
     runAction: (action) => hub.runAction(action),
+    openRecordings: extra.openRecordings ?? (async () => ({ status: 200, body: { ok: true, folder: extra.folder ?? dir } })),
   });
   const started = await bridge.start();
   t.after(async () => {
@@ -165,6 +166,38 @@ test("control actions round-trip through Studio", async (t) => {
   });
   assert.equal(muted.status, 200);
   assert.equal((await muted.json()).state.micMuted, true);
+});
+
+test("opening the recordings folder is a confirmed bridge command", async (t) => {
+  const opened = [];
+  const r = await withBridge(t, {
+    openRecordings: async () => {
+      opened.push("Videos/WhosLive Studio");
+      return { status: 200, body: { ok: true, folder: "Videos/WhosLive Studio" } };
+    },
+  });
+  const missing = await fetch(`http://127.0.0.1:${r.config.port}/v1/recordings/open`, { method: "POST" });
+  assert.equal(missing.status, 401);
+  const openedRes = await fetch(`http://127.0.0.1:${r.config.port}/v1/recordings/open`, {
+    method: "POST",
+    headers: auth(r.config),
+  });
+  assert.equal(openedRes.status, 200);
+  assert.equal((await openedRes.json()).folder, "Videos/WhosLive Studio");
+  assert.deepEqual(opened, ["Videos/WhosLive Studio"]);
+});
+
+test("start_stream is accepted as a control action", async (t) => {
+  const r = await withBridge(t, {
+    actionResult: { ok: true, state: { micMuted: false, desktopMuted: true, recording: false, live: true } },
+  });
+  const started = await fetch(`http://127.0.0.1:${r.config.port}/v1/controls/action`, {
+    method: "POST",
+    headers: auth(r.config, { "Content-Type": "application/json" }),
+    body: JSON.stringify({ action: "start_stream" }),
+  });
+  assert.equal(started.status, 200);
+  assert.equal((await started.json()).state.live, true);
 });
 
 test("EADDRINUSE is logged and does not throw", async (t) => {

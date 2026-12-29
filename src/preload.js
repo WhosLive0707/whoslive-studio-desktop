@@ -106,9 +106,10 @@ if (hello?.trusted) {
         };
       }
     },
-    /** Stream Deck controls. register({ micMuted, desktopMuted, recording, live }) whenever those change.
-     *  onAction(handler): handler(action) applies toggle_mic_mute, toggle_desktop_mute, toggle_record or save_clip
-     *  and returns (or resolves to) { ok, state?, error? }. */
+    /** Stream Deck controls. register({ micMuted, desktopMuted, recording, live, canGoLive? }) whenever those change.
+     *  onAction(handler): handler(action) applies toggle_mic_mute, toggle_desktop_mute, toggle_record, save_clip,
+     *  start_stream or end_stream and returns (or resolves to) { ok, state?, error? }. start_stream must run the
+     *  same Go Live flow as Studio's button, including the pre-live check. */
     controls: {
       register: (data) => ipcRenderer.invoke("desktop:controls-register", data ?? {}),
       onAction: (fn) => {

@@ -65,6 +65,7 @@ export class StreamDeckBridge {
     getControls = () => ({ micMuted: false, desktopMuted: false, recording: false, live: false }),
     switchScene = async () => ({ status: 409, body: { ok: false, error: "Studio is not ready" } }),
     runAction = async () => ({ status: 409, body: { ok: false, error: "Studio is not ready" } }),
+    openRecordings = async () => ({ status: 409, body: { ok: false, error: "Studio is not ready" } }),
   } = {}) {
     this.dataDir = dataDir;
     this.port = port;
@@ -74,6 +75,7 @@ export class StreamDeckBridge {
     this.getControls = getControls;
     this.switchScene = switchScene;
     this.runAction = runAction;
+    this.openRecordings = openRecordings;
     this.token = randomBytes(24).toString("base64url");
     this.server = null;
     this.boundPort = null;
@@ -200,6 +202,11 @@ export class StreamDeckBridge {
     }
     if (req.method === "GET" && url.pathname === "/v1/controls") {
       this.send(res, 200, this.getControls());
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/v1/recordings/open") {
+      const result = await this.openRecordings();
+      this.send(res, result.status, result.body);
       return;
     }
     if (req.method === "POST" && (url.pathname === "/v1/scenes/switch" || url.pathname === "/v1/controls/action")) {

@@ -3,8 +3,10 @@
 // that confirmation (or a timeout) before it answers the plugin.
 
 export const STREAM_DECK_TIMEOUT_MS = 5000;
+/** Go Live runs Studio's pre-live check, which can take longer than a mute or record toggle. */
+export const STREAM_DECK_START_TIMEOUT_MS = 120000;
 export const MAX_SCENES = 200;
-export const CONTROL_ACTIONS = ["toggle_mic_mute", "toggle_desktop_mute", "toggle_record", "save_clip"];
+export const CONTROL_ACTIONS = ["toggle_mic_mute", "toggle_desktop_mute", "toggle_record", "save_clip", "start_stream", "end_stream"];
 const ACTION_SET = new Set(CONTROL_ACTIONS);
 const ID = /^[\w.:@-]{1,200}$/;
 
@@ -29,12 +31,14 @@ export function cleanScenes(raw) {
 }
 
 export function cleanControls(raw) {
-  return {
+  const controls = {
     micMuted: raw?.micMuted === true,
     desktopMuted: raw?.desktopMuted === true,
     recording: raw?.recording === true,
     live: raw?.live === true,
   };
+  if (raw?.canGoLive === true || raw?.canGoLive === false) controls.canGoLive = raw.canGoLive;
+  return controls;
 }
 
 export function cleanAction(raw) {
@@ -53,7 +57,7 @@ function ok(body) {
  * sendSwitch({ requestId, sceneId }) / sendAction({ requestId, action }): deliver the request to the Studio page.
  * Return false when the page is gone. timeoutMs: how long the HTTP bridge waits for Studio to confirm.
  */
-export function createStreamDeckHub({ sendSwitch, sendAction, timeoutMs = STREAM_DECK_TIMEOUT_MS } = {}) {
+export function createStreamDeckHub({ sendSwitch, sendAction, timeoutMs = STREAM_DECK_TIMEOUT_MS, startTimeoutMs = STREAM_DECK_START_TIMEOUT_MS } = {}) {
   let owner = null;
   let scenes = [];
   let active = null;
@@ -80,13 +84,13 @@ export function createStreamDeckHub({ sendSwitch, sendAction, timeoutMs = STREAM
     for (const requestId of [...pending.keys()]) settle(requestId, fail(409, reason));
   }
 
-  function waitFor(kind, payload) {
+  function waitFor(kind, payload, waitMs = timeoutMs) {
     const requestId = `sd-${++seq}`;
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         pending.delete(requestId);
         resolve(fail(504, "Studio did not confirm in time"));
-      }, timeoutMs);
+      }, waitMs);
       pending.set(requestId, { kind, payload, resolve, timer });
       const sent = kind === "switch"
         ? sendSwitch?.({ requestId, sceneId: payload })
@@ -191,7 +195,7 @@ export function createStreamDeckHub({ sendSwitch, sendAction, timeoutMs = STREAM
       const name = cleanAction(action);
       if (!name) return fail(400, "A known control action is required");
       if (!controlsReady || !actionArmed || !owner) return fail(409, "Studio is not ready");
-      return waitFor("action", name);
+      return waitFor("action", name, name === "start_stream" ? startTimeoutMs : timeoutMs);
     },
   };
 }
