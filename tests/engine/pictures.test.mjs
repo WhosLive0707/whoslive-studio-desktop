@@ -27,6 +27,12 @@ test("pictureWant falls back to the main mix and keeps a known fps", () => {
   assert.equal(pictureWant({ fps: 59 }, main).fps, 60);
 });
 
+test("unknown or missing canvas stays the main picture, as a single planned rendition sends", () => {
+  assert.equal(canvasOf(undefined), "main");
+  assert.equal(canvasOf("main"), "main");
+  assert.equal(canvasOf(""), "main");
+});
+
 test("Kick ingest is held to 1080p60, 8000 kbps and 2 s keyframes", () => {
   assert.deepEqual(KICK_INGEST, { width: 1920, height: 1080, fps: 60, kbps: 8000, keyintSec: 2 });
   assert.deepEqual(fitKick({ width: 2560, height: 1440, fps: 60, kbps: 18000 }), { width: 1920, height: 1080, fps: 60, kbps: 8000, keyintSec: 2 });

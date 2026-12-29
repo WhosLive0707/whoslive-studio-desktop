@@ -203,6 +203,10 @@ test("Studio drives OBS: scene, devices, mixer, preview, then a stream that reac
   assert.deepEqual(out[3], { rate_control: "cbr", bitrate: 6000, keyint_sec: 2 });
   // No dynamic bitrate: changing the encoder's bitrate mid-stream can stop a hardware encoder for good.
   assert.deepEqual(out[4], { dynamicBitrate: false });
+  // One planned rendition: the same main encode as before, no extra picture canvas or encoder.
+  assert.ok(h.osnLog().some((e) => e[0] === "encoder" && e[2] === "wl-video"));
+  assert.ok(!h.osnLog().some((e) => e[0] === "encoder" && /^wl-video-r/.test(e[2])));
+  assert.ok(!h.osnLog().some((e) => e[0] === "scene" && /^wl-r/.test(e[1])));
   assert.match(relay.got.urls[0], /t=tok&a=aac$/);
   await h.until(() => relay.got.bytes > 8000);
   assert.deepEqual([...relay.got.firstBytes], [0x1a, 0x45, 0xdf, 0xa3]); // the stream starts with its Matroska header
