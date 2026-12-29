@@ -63,6 +63,8 @@ the main process. IPC from the page is accepted only from trusted Studio origins
 
 Mute, record and live keys set `DisableAutomaticStates` and paint from Studio's reported state, including when
 mute or live is changed inside Studio. End Stream needs a one-second hold so a tap does not stop the stream.
+Go Live (Toggle) is a single two-state key: tap while offline runs the same `start_stream` Go Live flow, and
+ending while live still needs that one-second hold. A tap while live shows Hold to end and does not stop the stream.
 
 ## Plugin
 
@@ -76,4 +78,5 @@ That writes `release/com.whoslive.streamdeck.streamDeckPlugin`. Install it by op
 `streamdeck install` if Elgato's CLI is on the PC. The packaged file is a build artifact and is not committed.
 
 Actions: Switch Scene (live picker, including BRB), Toggle Mic Mute, Toggle Desktop Audio Mute, Start/Stop
-Recording, Save Clip, Open Recordings Folder (`Videos\WhosLive Studio`), Start Stream (Go Live), End Stream.
+Recording, Save Clip, Open Recordings Folder (`Videos\WhosLive Studio`), Start Stream (Go Live), End Stream,
+Go Live (Toggle).

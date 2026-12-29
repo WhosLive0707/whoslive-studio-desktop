@@ -31,6 +31,22 @@ test("mic, desktop, record and live keys paint from Studio state, not from a pre
   assert.deepEqual(paintFor("com.whoslive.streamdeck.start-stream", { live: true }), { state: 1, title: "Live" });
   assert.deepEqual(paintFor("com.whoslive.streamdeck.end-stream", { live: true }), { state: 1, title: "Hold to end" });
   assert.deepEqual(paintFor("com.whoslive.streamdeck.end-stream", { live: false }), { state: 0, title: "Not live" });
+  assert.deepEqual(paintFor("com.whoslive.streamdeck.toggle-live", { live: false, canGoLive: true }), { state: 0, title: "Go Live" });
+  assert.deepEqual(paintFor("com.whoslive.streamdeck.toggle-live", { live: false, canGoLive: false }), { state: 0, title: "No dest" });
+  assert.deepEqual(paintFor("com.whoslive.streamdeck.toggle-live", { live: true }), { state: 1, title: "Live" });
+});
+
+test("Go Live toggle follows Studio live state and keeps the existing start and end keys", () => {
+  const plugin = fs.readFileSync(path.join(PLUGIN, "src", "plugin.js"), "utf8");
+  assert.match(plugin, /com\.whoslive\.streamdeck\.toggle-live/);
+  assert.match(plugin, /runAction\("start_stream"\)/);
+  assert.match(plugin, /runAction\("end_stream"\)/);
+  assert.match(plugin, /Hold to end/);
+  assert.match(plugin, /toggle-live" && !endHolds\.has/);
+  const startAt = plugin.indexOf('com.whoslive.streamdeck.start-stream');
+  const toggleAt = plugin.indexOf('com.whoslive.streamdeck.toggle-live');
+  assert.ok(startAt >= 0 && toggleAt > startAt);
+  assert.equal(plugin.slice(startAt, toggleAt).includes("endHolds"), false);
 });
 
 test("Studio mute changes inside the app still map to the muted key state", () => {

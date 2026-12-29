@@ -38,6 +38,7 @@ export function validatePlugin(dir = PLUGIN) {
     "com.whoslive.streamdeck.open-recordings",
     "com.whoslive.streamdeck.start-stream",
     "com.whoslive.streamdeck.end-stream",
+    "com.whoslive.streamdeck.toggle-live",
   ];
   const got = (manifest.Actions ?? []).map((a) => a.UUID);
   for (const id of wanted) if (!got.includes(id)) problems.push(`missing action ${id}`);
