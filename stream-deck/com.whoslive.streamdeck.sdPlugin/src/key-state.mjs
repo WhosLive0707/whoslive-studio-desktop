@@ -9,6 +9,7 @@ export const CONTROL_ACTIONS = new Set([
   "com.whoslive.streamdeck.toggle-record",
   "com.whoslive.streamdeck.start-stream",
   "com.whoslive.streamdeck.end-stream",
+  "com.whoslive.streamdeck.toggle-live",
 ]);
 
 export function shortErrorTitle(error) {
@@ -40,6 +41,11 @@ export function paintFor(action, state = {}) {
   }
   if (action === "com.whoslive.streamdeck.end-stream") {
     return { state: state.live ? 1 : 0, title: state.live ? "Hold to end" : "Not live" };
+  }
+  if (action === "com.whoslive.streamdeck.toggle-live") {
+    if (state.live) return { state: 1, title: "Live" };
+    if (state.canGoLive === false) return { state: 0, title: "No dest" };
+    return { state: 0, title: "Go Live" };
   }
   return null;
 }

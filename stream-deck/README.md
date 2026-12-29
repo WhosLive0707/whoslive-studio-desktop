@@ -4,7 +4,7 @@ Official free plugin by WhosLive. Requires Stream Deck 7.1 or later and WhosLive
 same PC.
 
 Actions: Switch Scene, Toggle Mic Mute, Toggle Desktop Audio Mute, Start/Stop Recording, Save Clip, Open
-Recordings Folder, Start Stream, End Stream.
+Recordings Folder, Start Stream, End Stream, Go Live (Toggle).
 
 The property inspector is local: nothing is loaded from a CDN. If the scene shown as selected is the current
 Studio scene, that choice is saved on the key even when the dropdown is never changed. A scene that was deleted

@@ -247,6 +247,8 @@ const ACTIONS = {
   "save-clip": "clip",
   "start-stream": "go-live",
   "start-stream-on": "live",
+  "toggle-live": "go-live",
+  "toggle-live-on": "live",
   "end-stream": "end-stream",
   "end-stream-on": "end-stream-on",
 };

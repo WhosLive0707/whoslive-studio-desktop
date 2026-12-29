@@ -1,6 +1,6 @@
 {
   "Name": "WhosLive Studio",
-  "Version": "1.0.1.0",
+  "Version": "1.0.2.0",
   "Author": "WhosLive",
   "Actions": [
     {
@@ -139,6 +139,26 @@
         {
           "Name": "Live",
           "Image": "imgs/actions/end-stream-on/key",
+          "TitleAlignment": "middle"
+        }
+      ]
+    },
+    {
+      "Name": "Go Live (Toggle)",
+      "UUID": "com.whoslive.streamdeck.toggle-live",
+      "Icon": "imgs/actions/toggle-live/icon",
+      "Tooltip": "Tap to go live with Studio's pre-live check. Hold to end the stream.",
+      "Controllers": ["Keypad"],
+      "DisableAutomaticStates": true,
+      "States": [
+        {
+          "Name": "Go Live",
+          "Image": "imgs/actions/toggle-live/key",
+          "TitleAlignment": "middle"
+        },
+        {
+          "Name": "Live",
+          "Image": "imgs/actions/toggle-live-on/key",
           "TitleAlignment": "middle"
         }
       ]
