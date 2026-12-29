@@ -34,7 +34,8 @@ has focus. A key another app already holds isn't taken from it, and a page's key
 ## Stream Deck
 
 The official free Stream Deck plugin switches scenes (including BRB), mutes mic and desktop audio, starts or stops
-recording, saves a clip, opens `Videos\WhosLive Studio`, and starts or ends the live stream. The desktop app listens
+recording, saves a clip, opens `Videos\WhosLive Studio`, starts or ends the live stream, and has a single Go Live
+toggle key. The desktop app listens
 on loopback (`48127` prod, `48128` Beta) and writes a per-user token to `streamdeck.json`. Studio confirms each
 switch and action through `whosliveDesktop.scenes` and `whosliveDesktop.controls` (`docs/stream-deck.md`).
 

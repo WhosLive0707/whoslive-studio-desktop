@@ -13,7 +13,7 @@ test("the official plugin manifest is branded WhosLive and lists every action", 
   const manifest = JSON.parse(readFileSync(path.join(PLUGIN, "manifest.json"), "utf8"));
   assert.equal(manifest.Author, "WhosLive");
   assert.equal(manifest.Name, "WhosLive Studio");
-  assert.equal(manifest.Version, "1.0.1.0");
+  assert.equal(manifest.Version, "1.0.2.0");
   assert.equal(manifest.Software.MinimumVersion, "7.1");
   assert.deepEqual(manifest.Actions.map((a) => a.Name), [
     "Switch Scene",
@@ -24,7 +24,15 @@ test("the official plugin manifest is branded WhosLive and lists every action", 
     "Open Recordings Folder",
     "Start Stream",
     "End Stream",
+    "Go Live (Toggle)",
   ]);
+  const start = manifest.Actions.find((a) => a.UUID === "com.whoslive.streamdeck.start-stream");
+  const end = manifest.Actions.find((a) => a.UUID === "com.whoslive.streamdeck.end-stream");
+  const toggle = manifest.Actions.find((a) => a.UUID === "com.whoslive.streamdeck.toggle-live");
+  assert.equal(start.Name, "Start Stream");
+  assert.equal(end.Name, "End Stream");
+  assert.equal(toggle.DisableAutomaticStates, true);
+  assert.equal(toggle.States.length, 2);
   for (const action of manifest.Actions) {
     if ((action.States ?? []).length > 1) assert.equal(action.DisableAutomaticStates, true, action.UUID);
   }

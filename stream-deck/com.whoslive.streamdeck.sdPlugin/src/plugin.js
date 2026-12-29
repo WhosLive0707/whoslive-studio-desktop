@@ -84,6 +84,7 @@ async function refreshSceneInspector(action, context, settings) {
 
 function applyPaint(context, action, state) {
   if ((holdUntil.get(context) ?? 0) > Date.now()) return;
+  if (endHolds.has(context)) return;
   const painted = paintFor(action, state);
   if (!painted) return;
   setState(context, painted.state);
@@ -194,6 +195,20 @@ async function onKeyDown(msg) {
       await paintVisibleControls();
       return;
     }
+    if (action === "com.whoslive.streamdeck.toggle-live") {
+      const state = await getControls();
+      if (state.live) {
+        endHolds.set(context, Date.now());
+        setTitle(context, "Hold to end");
+        return;
+      }
+      setTitle(context, "Going live");
+      const result = await runAction("start_stream");
+      showOk(context);
+      applyPaint(context, action, result.state ?? (await getControls()));
+      await paintVisibleControls();
+      return;
+    }
     const map = {
       "com.whoslive.streamdeck.toggle-mic": "toggle_mic_mute",
       "com.whoslive.streamdeck.toggle-desktop": "toggle_desktop_mute",
@@ -214,14 +229,17 @@ async function onKeyDown(msg) {
 
 async function onKeyUp(msg) {
   const { action, context } = msg;
-  if (action !== "com.whoslive.streamdeck.end-stream") return;
+  if (action !== "com.whoslive.streamdeck.end-stream" && action !== "com.whoslive.streamdeck.toggle-live") return;
+  if (action === "com.whoslive.streamdeck.toggle-live" && !endHolds.has(context)) return;
   const downAt = endHolds.get(context);
   endHolds.delete(context);
   if (!endStreamHoldReady(downAt, Date.now())) {
     try {
       const state = await getControls();
-      if (state.live) setTitle(context, "Hold to end");
-      else applyPaint(context, action, state);
+      if (state.live) {
+        setTitle(context, "Hold to end");
+        if (action === "com.whoslive.streamdeck.toggle-live") showAlert(context);
+      } else applyPaint(context, action, state);
     } catch {
       setTitle(context, "Studio");
     }
