@@ -25,6 +25,7 @@ import { BROWSER_FILES_MS, BROWSER_SOURCE, browserLoadNow, browserPaths, parkBro
 import { applyWindowsPriority } from "./winPriority.js";
 import { hostError, hostStarted } from "./startError.js";
 import { clipLayer, programItem, programLayer, programMap, programRegion } from "./vertical.js";
+import { canvasOf, isExtraPicture, pictureWant, sharesMainMix } from "./pictures.js";
 
 /* global require */
 // Only ever runs bundled (dist/engine-host.cjs, CommonJS); obs-studio-node is loaded from its own folder at run time.
@@ -67,7 +68,8 @@ const st = {
   // Round layers, each drawn through its own nested scene with OBS's alpha mask (circleLayer.js).
   // "main:<layer id>" | "vertical:<layer id>" -> { id, scene, mask, items }
   circles: new Map(),
-  outs: new Map(), // "main" | "vertical" -> { streaming, encoder, service, link, info, kbps, url, stopping }
+  outs: new Map(), // "main" | "vertical" | "r1"… -> { streaming, encoder, service, link, info, kbps, url, stopping }
+  pics: new Map(), // extra picture key -> { ctx, scene, nest, inner }: its own canvas, only while that picture is live
   audioTrack: null,
   recordings: "", // the folder Record and Clip save to (the app's Videos\WhosLive Studio), from init
   rec: null, // Record: { out, encoder, info, startedAt, started, startPromise, stopped, stopping, stopPromise }
@@ -594,6 +596,7 @@ async function shutdown() {
     endTransition();
     if (st.vcam) virtualCamera({ op: "stop" });
     dropVertical();
+    for (const key of [...st.pics.keys()]) dropExtraPicture(key);
     for (const { item } of st.items.values()) item.remove();
     dropCircles("main");
     for (const [id, p] of [...st.parked]) releaseParked(id, p);
@@ -904,7 +907,7 @@ function setScene(scene) {
   if (canvasChanged) {
     // A live stream keeps the picture it started with (the platforms need one resolution); so does a recording (one
     // size per file). The new size applies on the next scene once both are done.
-    if (st.outs.has("main") || (keepsCanvas() && st.plan)) next.canvas = st.plan?.canvas ?? next.canvas;
+    if (st.outs.has("main") || extraSharesMain() || (keepsCanvas() && st.plan)) next.canvas = st.plan?.canvas ?? next.canvas;
     else setCanvas(next.canvas);
   }
   const go = startTransition(scene?.transition);
@@ -1843,10 +1846,61 @@ function outputWindow({ hwnd, rect, show }) {
 
 /* ---------------- streaming ---------------- */
 
-/** "main" (default) or "vertical": which picture a stream call is about. */
-const canvasOf = (c) => (c === "vertical" ? "vertical" : "main");
 /** Events about a picture's stream say which (Studio's uploads listen for their own). */
 const emitFor = (canvas, event, data) => emit(event, { ...data, canvas });
+
+/** The main mix as it is going out now (a stream may have scaled the canvas down). */
+function mainMix() {
+  const cv = st.plan?.canvas ?? NO_CANVAS;
+  const out = st.mainOut ?? cv;
+  return { width: out.width, height: out.height, fps: cv.fps };
+}
+
+/** An extra picture's own canvas, showing the main scene, scaled to `want`. */
+function extraContext(key, want) {
+  const osn = st.osn;
+  const cv = st.plan?.canvas ?? NO_CANVAS;
+  let pic = st.pics.get(key);
+  if (!pic) {
+    const ctx = osn.VideoFactory.create();
+    const scene = osn.SceneFactory.createPrivate(`wl-${key}`);
+    const inner = scene.add(st.scene.source);
+    inner.video = ctx;
+    inner.boundsType = BOUNDS.stretch;
+    inner.bounds = { x: cv.width, y: cv.height };
+    // Nested on the program scene and drawn only on this canvas, like the vertical picture.
+    const nest = st.scene.add(scene.source);
+    nest.video = ctx;
+    pic = { ctx, scene, nest, inner };
+    st.pics.set(key, pic);
+  } else {
+    pic.inner.bounds = { x: cv.width, y: cv.height };
+  }
+  setCanvasOf(pic.ctx, { width: cv.width, height: cv.height, fps: want.fps }, { width: want.width, height: want.height });
+  return pic.ctx;
+}
+
+/** The extra picture's canvas goes once its stream has ended. */
+function dropExtraPicture(key) {
+  const pic = st.pics.get(key);
+  if (!pic) return;
+  try {
+    pic.nest?.remove();
+  } catch {
+    /* gone */
+  }
+  try {
+    pic.scene?.release();
+  } catch {
+    /* gone */
+  }
+  try {
+    pic.ctx?.destroy();
+  } catch {
+    /* gone */
+  }
+  st.pics.delete(key);
+}
 
 /** ffmpeg.exe can't be used on this PC (blocked or removed by antivirus, say): every stream from now on uses the
  *  built-in bridge, and the app remembers it if the engine restarts. The log says what gave it away. */
@@ -1857,7 +1911,7 @@ function useBuiltInBridge(why) {
   emit("bridge", { kind: "js" });
 }
 
-async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, reconnect = false, canvas: which, bridgeRetry = false }) {
+async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, fps, reconnect = false, canvas: which, bridgeRetry = false }) {
   const canvas = canvasOf(which);
   const held = st.outs.get(canvas);
   if (held && !reconnect) {
@@ -1869,24 +1923,37 @@ async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, 
     st.outs.delete(canvas);
   }
   if (canvas === "vertical" && !st.vctx) throw new Error("The vertical picture isn't set up");
+  if (isExtraPicture(canvas) && !st.plan) throw new Error("The picture isn't set up");
   if (!reconnect) {
     st.silentRetries.delete(canvas);
-    st.streamArgs.set(canvas, { kbps, audioKbps, prefer, width, height });
+    st.streamArgs.set(canvas, { kbps, audioKbps, prefer, width, height, fps });
   }
   // Nothing came out even on a fresh link: Studio's reconnects now fail, so it ends the stream and says so.
   else if ((st.silentRetries.get(canvas) ?? 0) > SILENT_RETRY_LIMIT) throw new Error("Engine output failed: no video");
   const osn = st.osn;
   let enc = pickEncoder(osn.VideoEncoderFactory.types(), { prefer, failed: st.failedEncoders });
   if (!enc) throw new Error("No video encoder is available on this PC.");
+  const extra = isExtraPicture(canvas);
   const plan = canvas === "vertical" ? st.vplan : st.plan;
-  const ctx = canvas === "vertical" ? st.vctx : st.ctx;
   const cv = plan?.canvas ?? (canvas === "vertical" ? { width: 1080, height: 1920, fps: 30 } : NO_CANVAS);
   // The stream's own size (a 1440p canvas can stream 1080p); OBS scales it on the GPU. Not while recording: the
   // recording's picture can't change size mid-file (OBS too keeps one output size while anything records), so the
   // stream goes out at the size the recording has.
   const keepSize = canvas === "main" && keepsCanvas();
-  if (!keepSize && width && height && (width !== cv.width || height !== cv.height)) setCanvasOf(ctx, cv, { width, height });
-  const size = keepSize ? (st.mainOut ?? cv) : { width: width ?? cv.width, height: height ?? cv.height };
+  let ctx = canvas === "vertical" ? st.vctx : st.ctx;
+  let size;
+  let outFps = cv.fps;
+  if (extra) {
+    // A second picture (Kick beside a higher YouTube encode, LinkedIn at 30 fps): its own encode, and its own
+    // canvas only when the size or frame rate differs from the main mix.
+    const want = pictureWant({ width, height, fps }, mainMix());
+    ctx = sharesMainMix(mainMix(), want) ? st.ctx : extraContext(canvas, want);
+    size = { width: want.width, height: want.height };
+    outFps = want.fps;
+  } else {
+    if (!keepSize && width && height && (width !== cv.width || height !== cv.height)) setCanvasOf(ctx, cv, { width, height });
+    size = keepSize ? (st.mainOut ?? cv) : { width: width ?? cv.width, height: height ?? cv.height };
+  }
   const link = new RelayLink({ ffmpeg: path.join(st.dir, "ffmpeg.exe"), url, kbps, bridge: st.bridge, log, busy: (on) => emit(on ? "busy" : "idle", on ? { why: "bridge" } : {}) });
   const out = { canvas, link, info: encoderInfo(enc.id), kbps, url, stopping: false, streaming: null, encoder: null, service: null, startedAt: Date.now(), preparing: true };
   st.outs.set(canvas, out);
@@ -1900,10 +1967,13 @@ async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, 
       st.outs.delete(canvas);
       // Back to the canvas's own size (a stream may have been scaled down); with a recording running, once it ends.
       if (plan && canvas === "main" && keepsCanvas()) st.restoreCanvas = true;
-      else if (plan) {
-        if (canvas === "main") st.restoreCanvas = false;
+      else if (plan && canvas === "main") {
+        st.restoreCanvas = false;
+        setCanvasOf(ctx, plan.canvas);
+      } else if (plan && canvas === "vertical") {
         setCanvasOf(ctx, plan.canvas);
       }
+      if (extra) dropExtraPicture(canvas);
     }
     // A start that failed because ffmpeg.exe can't run starts again on the built-in bridge (below): Studio hears
     // nothing. A live stream OBS couldn't get to ffmpeg.exe closes as usual, and Studio's reconnect goes out on the
@@ -1926,7 +1996,7 @@ async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, 
   try {
     // A GPU encoder that won't open (busy, or its driver refuses) is skipped for the next one, as OBS falls back.
     for (;;) {
-      out.encoder = osn.VideoEncoderFactory.create(enc.id, canvas === "vertical" ? "wl-video-vertical" : "wl-video", encoderSettings(enc.id, { kbps }));
+      out.encoder = osn.VideoEncoderFactory.create(enc.id, canvas === "main" ? "wl-video" : `wl-video-${canvas}`, encoderSettings(enc.id, { kbps }));
       if (!out.encoder.lastError) break;
       const why = out.encoder.lastError;
       releaseEncoder(out.encoder);
@@ -1945,7 +2015,7 @@ async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, 
     s.audioTrack = 1;
     s.enforceServiceBitrate = false;
     s.enableTwitchVOD = false;
-    out.service = osn.ServiceFactory.create("rtmp_custom", canvas === "vertical" ? "wl-local-vertical" : "wl-local", { server: "rtmp://127.0.0.1:1/live", key: "x", use_auth: false, bwtest: false });
+    out.service = osn.ServiceFactory.create("rtmp_custom", canvas === "main" ? "wl-local" : `wl-local-${canvas}`, { server: "rtmp://127.0.0.1:1/live", key: "x", use_auth: false, bwtest: false });
     s.service = out.service;
     const delay = osn.DelayFactory.create();
     delay.enabled = false;
@@ -1973,7 +2043,7 @@ async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, 
     out.preparing = false;
     if (st.outs.get(canvas) !== out || out.stopping || !out.service) throw new Error("The stream was stopped while starting");
     out.service.update({ server: link.rtmp.server, key: link.rtmp.key, use_auth: false, bwtest: false });
-    emitFor(canvas, "format", { encoder: out.info, kbps, width: size.width, height: size.height, fps: cv.fps });
+    emitFor(canvas, "format", { encoder: out.info, kbps, width: size.width, height: size.height, fps: outFps });
     link.connect();
     return { encoder: out.info };
   } catch (e) {
@@ -1981,10 +2051,11 @@ async function startStream({ url, kbps, audioKbps = 160, prefer, width, height, 
     link.shut(4500, "The engine couldn't start the stream", "output:start");
     stopOutput(true, out);
     if (st.outs.get(canvas) === out) st.outs.delete(canvas);
+    if (extra) dropExtraPicture(canvas);
     // ffmpeg.exe couldn't run (it never got going): the same start again, once, on the built-in bridge.
     if (!bridgeRetry && ffmpegUnusable(link)) {
       useBuiltInBridge(link.closedWhy);
-      return startStream({ url, kbps, audioKbps, prefer, width, height, reconnect, canvas: which, bridgeRetry: true });
+      return startStream({ url, kbps, audioKbps, prefer, width, height, fps, reconnect, canvas: which, bridgeRetry: true });
     }
     throw e;
   }
@@ -2302,9 +2373,11 @@ function dropRecording(rec, force) {
 
 /** A recording or a replay buffer is encoding the picture: its size can't change under it. */
 const keepsCanvas = () => !!st.rec || !!st.clip?.own;
+/** An extra picture encoding the main mix: that mix can't change size under it. */
+const extraSharesMain = () => [...st.outs.keys()].some((k) => isExtraPicture(k) && !st.pics.has(k));
 /** A stream that ended mid-recording left the canvas at the stream's size: back to its own size once nothing needs it. */
 function restoreCanvas() {
-  if (!st.restoreCanvas || keepsCanvas() || st.outs.has("main")) return;
+  if (!st.restoreCanvas || keepsCanvas() || st.outs.has("main") || extraSharesMain()) return;
   st.restoreCanvas = false;
   if (st.plan) setCanvas(st.plan.canvas);
 }
@@ -2646,6 +2719,13 @@ function statsTick() {
     emit("stats", { ...common, ...live(st.outs.get("main"), st.ctx), priority: st.priority });
     const v = st.outs.get("vertical");
     if (v) emitFor("vertical", "stats", { ...common, ...live(v, st.vctx), priority: st.priority });
+    for (const [key, pic] of st.pics) {
+      const extra = st.outs.get(key);
+      if (extra) emitFor(key, "stats", { ...common, ...live(extra, pic.ctx), priority: st.priority });
+    }
+    for (const [key, extra] of st.outs) {
+      if (isExtraPicture(key) && extra && !st.pics.has(key)) emitFor(key, "stats", { ...common, ...live(extra, st.ctx), priority: st.priority });
+    }
   } catch {
     /* engine going down */
   }

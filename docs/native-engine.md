@@ -69,7 +69,7 @@ Studio (web page in the app)  --whosliveDesktop.engine-->  app main process (src
 | `setAudio({ [sourceId]: { volume, muted, monitor: "off"/"only"/"output", syncMs } })` | Mixer settings. |
 | `preview(rect, show)` | Shows OBS's preview over the tile. `rect` is in CSS pixels of the page. Hide it while menus or dialogs cover the tile. |
 | `preview(rect, show, "vertical")` | The vertical picture's own preview over Studio's 9:16 tile (`engine.verticalPreview`). It shows once `setVerticalScene` has made the vertical canvas, so Studio sends the vertical scene while that tile is open, not only while live. |
-| `stream.start({ url, kbps, audioKbps?, prefer?, width?, height? })` | `url` is the relay URL with a fresh token, minted as today. `prefer` is an encoder id. |
+| `stream.start({ url, kbps, audioKbps?, prefer?, width?, height?, fps?, canvas? })` | `url` is the relay URL with a fresh token, minted as today. `prefer` is an encoder id. `canvas` `"r1"` / `"r2"` / … starts an extra horizontal picture (`pictures: true`). |
 | `stream.reconnect(url)` | After `closed`: a fresh token, the same as the browser path's reconnect. |
 | `stream.stop()` | Ends cleanly: the relay ends every platform, then `closed` with code 1000 arrives. |
 | `restart()` | A fresh engine (OBS and its host), as restarting the app would give. Send the scene, sound and preview again afterwards, as after `crashed`. Only when `capabilities.restart`. |
@@ -121,7 +121,21 @@ loads as an OBS browser source. That is how StreamElements and Streamlabs overla
 
    Plus the overlay route. The browser path stays for the website.
 3. **Parity extras**: recording and replay buffer (OBS's own), vertical output as a second canvas, rounded-corner
-   and border masks, per-platform renditions, and NVIDIA background removal (nv-filters ships with the engine).
+   and border masks, and NVIDIA background removal (nv-filters ships with the engine). Per-platform renditions
+   are in this build (`pictures: true`): see "Engine capabilities".
+
+## Per-platform pictures
+
+Studio starts one upload per picture. `"main"` is the best picture (Record takes its size from it). `"r1"`, `"r2"`,
+… are the others, each with its own `width`, `height`, `fps` and `kbps`. The relay still copies each upload to the
+platforms on that token; this PC never sees platform keys.
+
+A second encode runs only when Studio starts that picture. Same size and frame rate as the main mix: the extra
+picture shares that mix. A different size or frame rate gets its own canvas, scaled from the main scene.
+
+Kick's ingest is 1920x1080, 60 fps, 8,000 kbps, H.264 CBR, keyframes every 2 s. Twitch standard is 1080p60
+(6,000 kbps recommended). YouTube takes 1440p and a higher bitrate. Until Studio plans a separate Kick picture,
+one shared encode still has to meet Kick, which is what forces Twitch and YouTube down today.
 
 ## License
 
@@ -207,7 +221,7 @@ Game capture and browser sources are not kept warm across a scene change: they a
 
 ## Engine capabilities
 
-`whosliveDesktop.engine.version` stays **3**. The web already treats `version >= 4` together with `pictures: true` as per-platform renditions, which this build does not advertise. Gate the behaviour below on `engine.capabilities`. When a flag is missing, keep sending scenes exactly as today: images and GIFs inside overlay planes, videos and phone cameras as overlay WebRTC tracks, cameras with effects on the overlay path. This build still accepts those scenes.
+`whosliveDesktop.engine.version` is **4** and `pictures` is **true**: Studio may start extra horizontal pictures (`canvas` `"r1"`, `"r2"`, …) beside `"main"`. Each extra picture is its own encode and its own relay upload. A second canvas is made only when that picture's size or frame rate differs from the main mix; the same size and fps share the main mix and only add an encoder. Gate the other behaviour below on `engine.capabilities`. When a flag is missing, keep sending scenes exactly as today: images and GIFs inside overlay planes, videos and phone cameras as overlay WebRTC tracks, cameras with effects on the overlay path. This build still accepts those scenes.
 
 ```js
 engine.capabilities = {
@@ -217,6 +231,7 @@ engine.capabilities = {
   circleMask: true,      // OBS alpha mask, circle or a mask file
   maxOverlayPlanes: 2,   // please send at most two overlay browser sources per canvas
   overlayIdleFps: true,  // the app already slows idle overlay pages; nothing to send
+  pictures: true,        // extra horizontal pictures: stream.start canvas "r1", "r2", …
   record: true,          // Record: OBS records the main picture (see below)
   clips: false,          // Clip: off for now (see below)
   outputWindow: true,    // the vertical picture in its own window, for TikTok LIVE Studio (see below)
