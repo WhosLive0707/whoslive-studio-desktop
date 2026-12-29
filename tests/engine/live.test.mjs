@@ -14,3 +14,15 @@ test("either picture being live counts, and stopping one keeps the other", () =>
   const off = noteStream(mainDown.map, "vertical", false);
   assert.equal(off.streaming, false);
 });
+
+test("an extra picture counts as live on its own canvas", () => {
+  const extra = noteStream(new Map(), "r1", true);
+  assert.equal(extra.streaming, true);
+  assert.equal(extra.map.get("r1"), true);
+  assert.equal(extra.map.get("main"), undefined);
+  const both = noteStream(extra.map, "main", true);
+  const extraDown = noteStream(both.map, "r1", false);
+  assert.equal(extraDown.streaming, true);
+  assert.equal(noteStream(extraDown.map, "main", false).streaming, false);
+});
+

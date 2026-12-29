@@ -203,6 +203,10 @@ test("Studio drives OBS: scene, devices, mixer, preview, then a stream that reac
   assert.deepEqual(out[3], { rate_control: "cbr", bitrate: 6000, keyint_sec: 2 });
   // No dynamic bitrate: changing the encoder's bitrate mid-stream can stop a hardware encoder for good.
   assert.deepEqual(out[4], { dynamicBitrate: false });
+  // One planned rendition: the same main encode as before, no extra picture canvas or encoder.
+  assert.ok(h.osnLog().some((e) => e[0] === "encoder" && e[2] === "wl-video"));
+  assert.ok(!h.osnLog().some((e) => e[0] === "encoder" && /^wl-video-r/.test(e[2])));
+  assert.ok(!h.osnLog().some((e) => e[0] === "scene" && /^wl-r/.test(e[1])));
   assert.match(relay.got.urls[0], /t=tok&a=aac$/);
   await h.until(() => relay.got.bytes > 8000);
   assert.deepEqual([...relay.got.firstBytes], [0x1a, 0x45, 0xdf, 0xa3]); // the stream starts with its Matroska header
@@ -456,6 +460,44 @@ test("the vertical picture: its own canvas and layers, the main picture's copies
   await h.call("setVerticalScene", vscene);
   log = h.osnLog();
   assert.equal(log.filter((e) => e[0] === "display" && e[1] === "wl-preview-vertical").length, 2);
+});
+
+test("an extra picture: its own encode, a scaled canvas only when size or fps differs, main stays live", { skip }, async (t) => {
+  const h = startHost();
+  t.after(() => h.child.kill());
+  await h.until(() => h.events.find((e) => e.event === "hello"));
+  await h.call("init", { dir: mock, appData: tmpdir(), version: "test" });
+  await h.call("setScene", { ...scene(), canvas: { width: 2560, height: 1440, fps: 60 } });
+  const relay = await startRelay();
+  t.after(() => relay.wss.close());
+  await h.call("startStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=main`, kbps: 18000, width: 2560, height: 1440, fps: 60 });
+  await h.until(() => h.events.find((e) => e.event === "open" && (e.data.canvas === "main" || !e.data.canvas)));
+  const videosBefore = h.osnLog().filter((e) => e[0] === "video-set").length;
+  // Same size and fps as the main mix: a second encoder, no second canvas.
+  await h.call("startStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=same`, kbps: 6000, width: 2560, height: 1440, fps: 60, canvas: "r2" });
+  await h.until(() => h.events.find((e) => e.event === "open" && e.data.canvas === "r2"));
+  assert.equal(h.osnLog().filter((e) => e[0] === "video-set").length, videosBefore);
+  assert.ok(h.osnLog().some((e) => e[0] === "encoder" && e[2] === "wl-video-r2" && e[3]?.bitrate === 6000));
+  await h.call("stopStream", { canvas: "r2" });
+  await h.until(() => h.events.find((e) => e.event === "closed" && e.data.canvas === "r2"), 6000);
+  assert.ok(!h.events.some((e) => e.event === "closed" && (e.data.canvas === "main" || !e.data.canvas)));
+  // Kick's 1080p60 beside a 1440p main picture: its own canvas, scaled down, 8000 kbps, 2 s keyframes.
+  await h.call("startStream", { url: `ws://127.0.0.1:${relay.port}/ingest?t=kick`, kbps: 8000, width: 1920, height: 1080, fps: 60, canvas: "r1" });
+  await h.until(() => h.events.find((e) => e.event === "open" && e.data.canvas === "r1"));
+  await h.until(() => relay.got.urls.length === 3);
+  const scaled = h.osnLog().filter((e) => e[0] === "video-set" && e[4] === 1920 && e[5] === 1080);
+  assert.ok(scaled.length >= 1, "the extra picture's canvas is scaled to 1080p");
+  const kickEnc = h.osnLog().filter((e) => e[0] === "encoder" && e[2] === "wl-video-r1").at(-1);
+  assert.equal(kickEnc[3].bitrate, 8000);
+  assert.equal(kickEnc[3].keyint_sec, 2);
+  const format = h.events.find((e) => e.event === "format" && e.data.canvas === "r1");
+  assert.deepEqual({ width: format.data.width, height: format.data.height, fps: format.data.fps, kbps: format.data.kbps }, { width: 1920, height: 1080, fps: 60, kbps: 8000 });
+  await h.until(() => h.events.find((e) => e.event === "stats" && e.data.canvas === "r1" && e.data.live));
+  await h.call("stopStream", { canvas: "r1" });
+  await h.until(() => h.events.find((e) => e.event === "closed" && e.data.canvas === "r1"), 6000);
+  assert.ok(!h.events.some((e) => e.event === "closed" && (e.data.canvas === "main" || !e.data.canvas)));
+  await h.call("stopStream", {});
+  await h.until(() => h.events.find((e) => e.event === "closed" && (e.data.canvas === "main" || !e.data.canvas)), 6000);
 });
 
 test("the output window for TikTok LIVE Studio: the vertical picture in its own display, kept while it's open, then gone", { skip }, async (t) => {

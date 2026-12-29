@@ -123,6 +123,20 @@ loads as an OBS browser source. That is how StreamElements and Streamlabs overla
 3. **Parity extras**: recording and replay buffer (OBS's own), vertical output as a second canvas, rounded-corner
    and border masks, per-platform renditions, and NVIDIA background removal (nv-filters ships with the engine).
 
+## Per-platform pictures
+
+The engine can start extra horizontal pictures (`canvas` `"r1"`, `"r2"`, …) beside `"main"`. Each extra picture is
+its own encode and its own relay upload. A second canvas is made only when that picture's size or frame rate
+differs from the main mix; the same size and fps share the main mix and only add an encoder.
+
+This build does **not** advertise `pictures: true` or engine version 4. Studio therefore still plans one main
+picture, as today, and a release before the web planner splits destinations keeps the same Go Live path. When
+Studio is ready to start extra pictures, advertise `version: 4` and `pictures: true`.
+
+Kick's ingest is 1920x1080, 60 fps, 8,000 kbps, H.264 CBR, keyframes every 2 s. Twitch standard is 1080p60
+(6,000 kbps recommended). YouTube takes 1440p and a higher bitrate. Until Studio plans a separate Kick picture,
+one shared encode still has to meet Kick, which is what forces Twitch and YouTube down today.
+
 ## License
 
 WhosLive Studio is GPL-3.0-or-later (`LICENSE`), the same model as Streamlabs Desktop, which ships the same engine.
