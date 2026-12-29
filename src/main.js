@@ -1,6 +1,6 @@
 import { app, BrowserWindow, desktopCapturer, dialog, globalShortcut, ipcMain, Menu, net, session, shell, webContents } from "electron";
 import { autoUpdater } from "electron-updater";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { BrowserSources } from "./browserSources.js";
@@ -900,6 +900,22 @@ app.whenReady().then(() => {
     getControls: () => streamDeck.snapshotControls(),
     switchScene: (id) => streamDeck.switchScene(id),
     runAction: (action) => streamDeck.runAction(action),
+    openRecordings: async () => {
+      try {
+        const folder = recordingsDir();
+        mkdirSync(folder, { recursive: true });
+        const error = await shell.openPath(folder);
+        if (error) {
+          appLog("streamdeck-open-recordings", { error, folder });
+          return { status: 500, body: { ok: false, error } };
+        }
+        return { status: 200, body: { ok: true, folder } };
+      } catch (err) {
+        const error = String(err?.message ?? err);
+        appLog("streamdeck-open-recordings", { error });
+        return { status: 500, body: { ok: false, error } };
+      }
+    },
   });
   void streamDeckBridge.start();
   if (app.isPackaged || process.env.WL_UPDATES_TEST) {
