@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 const TIMEOUT_MS = 8000;
+export const START_STREAM_TIMEOUT_MS = 125000;
 
 function appDataDir() {
   return process.env.APPDATA || path.join(process.env.USERPROFILE || "", "AppData", "Roaming");
@@ -33,7 +34,7 @@ export function readBridgeConfig() {
   return null;
 }
 
-async function request(method, pathname, body) {
+async function request(method, pathname, body, timeoutMs = TIMEOUT_MS) {
   const config = readBridgeConfig();
   if (!config) {
     const err = new Error("Open WhosLive Studio to use this key");
@@ -47,7 +48,7 @@ async function request(method, pathname, body) {
       ...(body ? { "Content-Type": "application/json" } : {}),
     },
     body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   let data = {};
   try {
@@ -82,11 +83,10 @@ export async function getControls() {
 }
 
 export async function runAction(action) {
-  return request("POST", "/v1/controls/action", { action });
+  const timeoutMs = action === "start_stream" ? START_STREAM_TIMEOUT_MS : TIMEOUT_MS;
+  return request("POST", "/v1/controls/action", { action }, timeoutMs);
 }
 
-export function recordingsFolder() {
-  const userProfile = process.env.USERPROFILE;
-  if (!userProfile) throw new Error("USERPROFILE is not available");
-  return path.join(userProfile, "Videos", "WhosLive Studio");
+export async function openRecordings() {
+  return request("POST", "/v1/recordings/open");
 }

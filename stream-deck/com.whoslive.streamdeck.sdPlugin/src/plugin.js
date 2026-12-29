@@ -1,7 +1,9 @@
-import { mkdirSync } from "node:fs";
-import { spawn } from "node:child_process";
 import WebSocket from "ws";
-import { getControls, getScenes, recordingsFolder, runAction, switchScene } from "./whoslive-api.js";
+import { getControls, getScenes, openRecordings, runAction, switchScene } from "./whoslive-api.js";
+import { CONTROL_ACTIONS, endStreamHoldReady, paintFor, shortErrorTitle } from "./key-state.mjs";
+import { ensureAndOpenRecordings } from "./recordings-folder.mjs";
+
+const POLL_MS = 750;
 
 const args = Object.fromEntries(
   process.argv.slice(2).reduce((pairs, value, i, all) => {
@@ -20,6 +22,9 @@ if (!port || !pluginUUID || !registerEvent) {
 
 const ws = new WebSocket(`ws://127.0.0.1:${port}`);
 const contexts = new Map();
+const endHolds = new Map();
+const holdUntil = new Map();
+let pollTimer = null;
 
 function send(payload) {
   if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(payload));
@@ -77,21 +82,63 @@ async function refreshSceneInspector(action, context, settings) {
   }
 }
 
+function applyPaint(context, action, state) {
+  if ((holdUntil.get(context) ?? 0) > Date.now()) return;
+  const painted = paintFor(action, state);
+  if (!painted) return;
+  setState(context, painted.state);
+  setTitle(context, painted.title);
+}
+
 async function paintControl(context, action) {
   try {
     const state = await getControls();
-    if (action === "com.whoslive.streamdeck.toggle-mic") {
-      setState(context, state.micMuted ? 1 : 0);
-      setTitle(context, state.micMuted ? "Mic muted" : "Mic live");
-    } else if (action === "com.whoslive.streamdeck.toggle-desktop") {
-      setState(context, state.desktopMuted ? 1 : 0);
-      setTitle(context, state.desktopMuted ? "Desktop muted" : "Desktop");
-    } else if (action === "com.whoslive.streamdeck.toggle-record") {
-      setState(context, state.recording ? 1 : 0);
-      setTitle(context, state.recording ? "Recording" : "Record");
-    }
+    applyPaint(context, action, state);
   } catch {
     setTitle(context, "Studio");
+  }
+}
+
+async function paintVisibleControls() {
+  let state;
+  try {
+    state = await getControls();
+  } catch {
+    return;
+  }
+  for (const [context, info] of contexts) {
+    if (CONTROL_ACTIONS.has(info.action)) applyPaint(context, info.action, state);
+  }
+}
+
+function startPolling() {
+  if (pollTimer) return;
+  pollTimer = setInterval(() => {
+    void paintVisibleControls();
+  }, POLL_MS);
+}
+
+function failKey(context, err) {
+  holdUntil.set(context, Date.now() + 2500);
+  setTitle(context, shortErrorTitle(err?.message ?? err));
+  showAlert(context);
+}
+
+async function openRecordingsFolder(context) {
+  try {
+    await openRecordings();
+    showOk(context);
+    return;
+  } catch (err) {
+    if (err?.status && err.status !== 0 && err.status !== 404) {
+      /* Studio answered but could not open; still try locally so a missing folder is created. */
+    }
+  }
+  try {
+    ensureAndOpenRecordings();
+    showOk(context);
+  } catch (err) {
+    failKey(context, err);
   }
 }
 
@@ -100,11 +147,7 @@ async function onKeyDown(msg) {
   const settings = payload?.settings ?? {};
   try {
     if (action === "com.whoslive.streamdeck.open-recordings") {
-      const folder = recordingsFolder();
-      mkdirSync(folder, { recursive: true });
-      const child = spawn("explorer.exe", [folder], { detached: true, stdio: "ignore", windowsHide: true });
-      child.unref();
-      showOk(context);
+      await openRecordingsFolder(context);
       return;
     }
     if (action === "com.whoslive.streamdeck.switch-scene") {
@@ -128,6 +171,29 @@ async function onKeyDown(msg) {
       showOk(context);
       return;
     }
+    if (action === "com.whoslive.streamdeck.end-stream") {
+      endHolds.set(context, Date.now());
+      try {
+        const state = await getControls();
+        if (!state.live) {
+          setTitle(context, "Not live");
+          showAlert(context);
+          return;
+        }
+        setTitle(context, "Hold to end");
+      } catch (err) {
+        failKey(context, err);
+      }
+      return;
+    }
+    if (action === "com.whoslive.streamdeck.start-stream") {
+      setTitle(context, "Going live");
+      const result = await runAction("start_stream");
+      showOk(context);
+      applyPaint(context, action, result.state ?? (await getControls()));
+      await paintVisibleControls();
+      return;
+    }
     const map = {
       "com.whoslive.streamdeck.toggle-mic": "toggle_mic_mute",
       "com.whoslive.streamdeck.toggle-desktop": "toggle_desktop_mute",
@@ -135,17 +201,51 @@ async function onKeyDown(msg) {
       "com.whoslive.streamdeck.save-clip": "save_clip",
     };
     if (map[action]) {
-      await runAction(map[action]);
+      const result = await runAction(map[action]);
       showOk(context);
-      await paintControl(context, action);
+      if (result.state) applyPaint(context, action, result.state);
+      else await paintControl(context, action);
+      await paintVisibleControls();
     }
-  } catch {
-    showAlert(context);
+  } catch (err) {
+    failKey(context, err);
+  }
+}
+
+async function onKeyUp(msg) {
+  const { action, context } = msg;
+  if (action !== "com.whoslive.streamdeck.end-stream") return;
+  const downAt = endHolds.get(context);
+  endHolds.delete(context);
+  if (!endStreamHoldReady(downAt, Date.now())) {
+    try {
+      const state = await getControls();
+      if (state.live) setTitle(context, "Hold to end");
+      else applyPaint(context, action, state);
+    } catch {
+      setTitle(context, "Studio");
+    }
+    return;
+  }
+  try {
+    const state = await getControls();
+    if (!state.live) {
+      applyPaint(context, action, state);
+      showAlert(context);
+      return;
+    }
+    const result = await runAction("end_stream");
+    showOk(context);
+    applyPaint(context, action, result.state ?? (await getControls()));
+    await paintVisibleControls();
+  } catch (err) {
+    failKey(context, err);
   }
 }
 
 ws.on("open", () => {
   send({ event: registerEvent, uuid: pluginUUID });
+  startPolling();
 });
 
 ws.on("message", (raw) => {
@@ -174,8 +274,15 @@ ws.on("message", (raw) => {
     } else {
       void paintControl(context, msg.action);
     }
+  } else if (msg.event === "willDisappear") {
+    if (context) {
+      contexts.delete(context);
+      endHolds.delete(context);
+    }
   } else if (msg.event === "keyDown") {
     void onKeyDown(msg);
+  } else if (msg.event === "keyUp") {
+    void onKeyUp(msg);
   } else if (msg.event === "propertyInspectorDidAppear" || msg.event === "didReceiveSettings") {
     if (msg.action === "com.whoslive.streamdeck.switch-scene") {
       void refreshSceneInspector(msg.action, context, msg.payload?.settings ?? {});
@@ -194,7 +301,10 @@ ws.on("message", (raw) => {
   }
 });
 
-ws.on("close", () => process.exit(0));
+ws.on("close", () => {
+  if (pollTimer) clearInterval(pollTimer);
+  process.exit(0);
+});
 ws.on("error", (err) => {
   console.error(err);
   process.exit(1);

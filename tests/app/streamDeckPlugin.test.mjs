@@ -13,6 +13,7 @@ test("the official plugin manifest is branded WhosLive and lists every action", 
   const manifest = JSON.parse(readFileSync(path.join(PLUGIN, "manifest.json"), "utf8"));
   assert.equal(manifest.Author, "WhosLive");
   assert.equal(manifest.Name, "WhosLive Studio");
+  assert.equal(manifest.Version, "1.0.1.0");
   assert.equal(manifest.Software.MinimumVersion, "7.1");
   assert.deepEqual(manifest.Actions.map((a) => a.Name), [
     "Switch Scene",
@@ -21,7 +22,12 @@ test("the official plugin manifest is branded WhosLive and lists every action", 
     "Start/Stop Recording",
     "Save Clip",
     "Open Recordings Folder",
+    "Start Stream",
+    "End Stream",
   ]);
+  for (const action of manifest.Actions) {
+    if ((action.States ?? []).length > 1) assert.equal(action.DisableAutomaticStates, true, action.UUID);
+  }
 });
 
 test("the scene picker is local and saves the scene that is shown as selected", () => {

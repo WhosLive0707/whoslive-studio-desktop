@@ -24,6 +24,8 @@ test("scene ids and control actions are cleaned before Studio sees them", () => 
     { id: "camera", name: "Camera" },
   ]);
   assert.equal(cleanAction("toggle_mic_mute"), "toggle_mic_mute");
+  assert.equal(cleanAction("start_stream"), "start_stream");
+  assert.equal(cleanAction("end_stream"), "end_stream");
   assert.equal(cleanAction("drop_table"), "");
 });
 
@@ -95,6 +97,60 @@ test("an unknown control action is 400, and a missing handler is 409", async () 
   const r = rig();
   assert.equal((await r.hub.runAction("explode")).status, 400);
   assert.equal((await r.hub.runAction("save_clip")).status, 409);
+});
+
+test("start_stream and end_stream wait for Studio and keep canGoLive", async () => {
+  const r = rig();
+  r.hub.registerControls(r.owner, { micMuted: false, desktopMuted: false, recording: false, live: false, canGoLive: true });
+  r.hub.armAction(r.owner);
+  const pending = r.hub.runAction("start_stream");
+  await Promise.resolve();
+  assert.equal(r.sent[0][1].action, "start_stream");
+  r.hub.confirmAction(r.owner, r.sent[0][1].requestId, {
+    ok: true,
+    state: { micMuted: false, desktopMuted: false, recording: false, live: true, canGoLive: true },
+  });
+  const started = await pending;
+  assert.equal(started.status, 200);
+  assert.equal(started.body.state.live, true);
+  assert.equal(r.hub.snapshotControls().canGoLive, true);
+
+  const ending = r.hub.runAction("end_stream");
+  await Promise.resolve();
+  r.hub.confirmAction(r.owner, r.sent[1][1].requestId, {
+    ok: false,
+    error: "Not live",
+    state: { micMuted: false, desktopMuted: false, recording: false, live: false, canGoLive: true },
+  });
+  const ended = await ending;
+  assert.equal(ended.status, 409);
+  assert.equal(ended.body.error, "Not live");
+});
+
+test("Go Live can wait longer than a mute toggle for Studio's pre-live check", async () => {
+  const r = rig({ timeoutMs: 30 });
+  r.hub = createStreamDeckHub({
+    timeoutMs: 30,
+    startTimeoutMs: 200,
+    sendAction: (payload) => {
+      r.sent.push(["action", payload]);
+      return true;
+    },
+  });
+  r.hub.registerControls(r.owner, { micMuted: false, desktopMuted: false, recording: false, live: false });
+  r.hub.armAction(r.owner);
+  const mute = r.hub.runAction("toggle_mic_mute");
+  const live = r.hub.runAction("start_stream");
+  const muteResult = await mute;
+  assert.equal(muteResult.status, 504);
+  await Promise.resolve();
+  r.hub.confirmAction(r.owner, r.sent.find((row) => row[1].action === "start_stream")[1].requestId, {
+    ok: true,
+    state: { live: true },
+  });
+  const liveResult = await live;
+  assert.equal(liveResult.status, 200);
+  assert.equal(liveResult.body.state.live, true);
 });
 
 test("dropping the Studio page fails in-flight Stream Deck requests", async () => {

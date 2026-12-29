@@ -36,12 +36,19 @@ export function validatePlugin(dir = PLUGIN) {
     "com.whoslive.streamdeck.toggle-record",
     "com.whoslive.streamdeck.save-clip",
     "com.whoslive.streamdeck.open-recordings",
+    "com.whoslive.streamdeck.start-stream",
+    "com.whoslive.streamdeck.end-stream",
   ];
   const got = (manifest.Actions ?? []).map((a) => a.UUID);
   for (const id of wanted) if (!got.includes(id)) problems.push(`missing action ${id}`);
+  for (const action of manifest.Actions ?? []) {
+    if ((action.States ?? []).length > 1 && action.DisableAutomaticStates !== true) {
+      problems.push(`${action.UUID} must set DisableAutomaticStates so the key mirrors Studio`);
+    }
+  }
   const files = walk(dir).map((f) => path.relative(dir, f).replaceAll("\\", "/"));
   for (const file of files) {
-    if (!/\.(html|js|css|json)$/i.test(file)) continue;
+    if (!/\.(html|js|mjs|css|json)$/i.test(file)) continue;
     const text = readFileSync(path.join(dir, file), "utf8");
     if (/sdpi-components\.dev|https?:\/\/[^"' ]+cdn/i.test(text)) problems.push(`${file} loads an external CDN`);
   }

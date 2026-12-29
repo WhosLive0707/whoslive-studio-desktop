@@ -214,6 +214,16 @@ function draw(kind, size, key) {
   } else if (kind === "clip") {
     circle(c, 36 * s, 36 * s, 18 * s, WHITE, false);
     circle(c, 36 * s, 36 * s, 6 * s, ink, true);
+  } else if (kind === "go-live") {
+    line(c, 26 * s, 20 * s, 26 * s, 52 * s, WHITE, stroke);
+    line(c, 26 * s, 20 * s, 52 * s, 36 * s, WHITE, stroke);
+    line(c, 26 * s, 52 * s, 52 * s, 36 * s, WHITE, stroke);
+  } else if (kind === "live") {
+    circle(c, 36 * s, 36 * s, 16 * s, MUTED, true);
+  } else if (kind === "end-stream") {
+    rect(c, 24 * s, 24 * s, 24 * s, 24 * s, WHITE, true);
+  } else if (kind === "end-stream-on") {
+    rect(c, 24 * s, 24 * s, 24 * s, 24 * s, MUTED, true);
   }
   if (key) line(c, 12 * s, 64 * s, 60 * s, 64 * s, TEAL, Math.max(1, Math.round(1.2 * s)));
   return encodePng(size, size, c.px);
@@ -235,6 +245,10 @@ const ACTIONS = {
   "toggle-record": "record",
   "toggle-record-on": "recording",
   "save-clip": "clip",
+  "start-stream": "go-live",
+  "start-stream-on": "live",
+  "end-stream": "end-stream",
+  "end-stream-on": "end-stream-on",
 };
 
 for (const scale of [1, 2]) {

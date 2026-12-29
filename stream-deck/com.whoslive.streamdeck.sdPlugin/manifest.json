@@ -1,6 +1,6 @@
 {
   "Name": "WhosLive Studio",
-  "Version": "1.0.0.0",
+  "Version": "1.0.1.0",
   "Author": "WhosLive",
   "Actions": [
     {
@@ -23,12 +23,15 @@
       "Icon": "imgs/actions/toggle-mic/icon",
       "Tooltip": "Mute or unmute the WhosLive Studio microphone.",
       "Controllers": ["Keypad"],
+      "DisableAutomaticStates": true,
       "States": [
         {
+          "Name": "Mic live",
           "Image": "imgs/actions/toggle-mic/key",
           "TitleAlignment": "middle"
         },
         {
+          "Name": "Mic muted",
           "Image": "imgs/actions/toggle-mic-muted/key",
           "TitleAlignment": "middle"
         }
@@ -40,12 +43,15 @@
       "Icon": "imgs/actions/toggle-desktop/icon",
       "Tooltip": "Mute or unmute WhosLive Studio desktop audio.",
       "Controllers": ["Keypad"],
+      "DisableAutomaticStates": true,
       "States": [
         {
+          "Name": "Desktop live",
           "Image": "imgs/actions/toggle-desktop/key",
           "TitleAlignment": "middle"
         },
         {
+          "Name": "Desktop muted",
           "Image": "imgs/actions/toggle-desktop-muted/key",
           "TitleAlignment": "middle"
         }
@@ -57,12 +63,15 @@
       "Icon": "imgs/actions/toggle-record/icon",
       "Tooltip": "Start or stop a WhosLive Studio recording.",
       "Controllers": ["Keypad"],
+      "DisableAutomaticStates": true,
       "States": [
         {
+          "Name": "Record",
           "Image": "imgs/actions/toggle-record/key",
           "TitleAlignment": "middle"
         },
         {
+          "Name": "Recording",
           "Image": "imgs/actions/toggle-record-on/key",
           "TitleAlignment": "middle"
         }
@@ -93,12 +102,52 @@
           "TitleAlignment": "middle"
         }
       ]
+    },
+    {
+      "Name": "Start Stream",
+      "UUID": "com.whoslive.streamdeck.start-stream",
+      "Icon": "imgs/actions/start-stream/icon",
+      "Tooltip": "Go live in WhosLive Studio. Runs the same pre-live check as the Go Live button.",
+      "Controllers": ["Keypad"],
+      "DisableAutomaticStates": true,
+      "States": [
+        {
+          "Name": "Go Live",
+          "Image": "imgs/actions/start-stream/key",
+          "TitleAlignment": "middle"
+        },
+        {
+          "Name": "Live",
+          "Image": "imgs/actions/start-stream-on/key",
+          "TitleAlignment": "middle"
+        }
+      ]
+    },
+    {
+      "Name": "End Stream",
+      "UUID": "com.whoslive.streamdeck.end-stream",
+      "Icon": "imgs/actions/end-stream/icon",
+      "Tooltip": "Hold to end the live WhosLive Studio stream.",
+      "Controllers": ["Keypad"],
+      "DisableAutomaticStates": true,
+      "States": [
+        {
+          "Name": "Not live",
+          "Image": "imgs/actions/end-stream/key",
+          "TitleAlignment": "middle"
+        },
+        {
+          "Name": "Live",
+          "Image": "imgs/actions/end-stream-on/key",
+          "TitleAlignment": "middle"
+        }
+      ]
     }
   ],
   "Category": "WhosLive Studio",
   "CategoryIcon": "imgs/plugin/category-icon",
   "CodePath": "bin/plugin.js",
-  "Description": "Official free Stream Deck plugin for WhosLive Studio: switch scenes, mute, record, clip, and open the recordings folder.",
+  "Description": "Official free Stream Deck plugin for WhosLive Studio: switch scenes, mute, record, clip, go live, end stream, and open the recordings folder.",
   "Icon": "imgs/plugin/marketplace",
   "SDKVersion": 2,
   "Software": {
