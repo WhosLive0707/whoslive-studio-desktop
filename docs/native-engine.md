@@ -129,9 +129,10 @@ The engine can start extra horizontal pictures (`canvas` `"r1"`, `"r2"`, …) be
 its own encode and its own relay upload. A second canvas is made only when that picture's size or frame rate
 differs from the main mix; the same size and fps share the main mix and only add an encoder.
 
-This build does **not** advertise `pictures: true` or engine version 4. Studio therefore still plans one main
-picture, as today, and a release before the web planner splits destinations keeps the same Go Live path. When
-Studio is ready to start extra pictures, advertise `version: 4` and `pictures: true`.
+This build advertises `version: 4` and `pictures: true`. Studio plans extra pictures only when both are set.
+The planner that is live today treats those flags as permission to stop forcing one main picture, so this
+advertisement must not ship until the web planner that splits Kick and YouTube is live. A planner that asks
+for only `main` still starts one picture.
 
 Kick's ingest is 1920x1080, 60 fps, 8,000 kbps, H.264 CBR, keyframes every 2 s. Twitch standard is 1080p60
 (6,000 kbps recommended). YouTube takes 1440p and a higher bitrate. Until Studio plans a separate Kick picture,
@@ -221,7 +222,7 @@ Game capture and browser sources are not kept warm across a scene change: they a
 
 ## Engine capabilities
 
-`whosliveDesktop.engine.version` stays **3**. The web already treats `version >= 4` together with `pictures: true` as per-platform renditions, which this build does not advertise. Gate the behaviour below on `engine.capabilities`. When a flag is missing, keep sending scenes exactly as today: images and GIFs inside overlay planes, videos and phone cameras as overlay WebRTC tracks, cameras with effects on the overlay path. This build still accepts those scenes.
+`whosliveDesktop.engine.version` is **4**, and `engine.pictures` is **true**. The web treats `version >= 4` together with `pictures: true` as per-platform renditions. Gate the behaviour below on `engine.capabilities`. When a flag is missing, keep sending scenes exactly as today: images and GIFs inside overlay planes, videos and phone cameras as overlay WebRTC tracks, cameras with effects on the overlay path. This build still accepts those scenes.
 
 ```js
 engine.capabilities = {
