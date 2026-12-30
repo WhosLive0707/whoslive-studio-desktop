@@ -130,13 +130,12 @@ its own encode and its own relay upload. A second canvas is made only when that 
 differs from the main mix; the same size and fps share the main mix and only add an encoder.
 
 This build advertises `version: 4` and `pictures: true`. Studio plans extra pictures only when both are set.
-The planner that is live today treats those flags as permission to stop forcing one main picture, so this
-advertisement must not ship until the web planner that splits Kick and YouTube is live. A planner that asks
+The live web planner splits a destination whose limits sit below the chosen picture. A planner that asks
 for only `main` still starts one picture.
 
 Kick's ingest is 1920x1080, 60 fps, 8,000 kbps, H.264 CBR, keyframes every 2 s. Twitch standard is 1080p60
-(6,000 kbps recommended). YouTube takes 1440p and a higher bitrate. Until Studio plans a separate Kick picture,
-one shared encode still has to meet Kick, which is what forces Twitch and YouTube down today.
+(6,000 kbps recommended). YouTube takes 1440p and a higher bitrate. With version 4, a 1440p choice can stay
+1440p on YouTube while Kick and Twitch get their own 1080p60 pictures.
 
 ## License
 
