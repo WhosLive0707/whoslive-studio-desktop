@@ -123,6 +123,20 @@ loads as an OBS browser source. That is how StreamElements and Streamlabs overla
 3. **Parity extras**: recording and replay buffer (OBS's own), vertical output as a second canvas, rounded-corner
    and border masks, per-platform renditions, and NVIDIA background removal (nv-filters ships with the engine).
 
+## Per-platform pictures
+
+The engine can start extra horizontal pictures (`canvas` `"r1"`, `"r2"`, …) beside `"main"`. Each extra picture is
+its own encode and its own relay upload. A second canvas is made only when that picture's size or frame rate
+differs from the main mix; the same size and fps share the main mix and only add an encoder.
+
+This build advertises `version: 4` and `pictures: true`. Studio plans extra pictures only when both are set.
+The live web planner splits a destination whose limits sit below the chosen picture. A planner that asks
+for only `main` still starts one picture.
+
+Kick's ingest is 1920x1080, 60 fps, 8,000 kbps, H.264 CBR, keyframes every 2 s. Twitch standard is 1080p60
+(6,000 kbps recommended). YouTube takes 1440p and a higher bitrate. With version 4, a 1440p choice can stay
+1440p on YouTube while Kick and Twitch get their own 1080p60 pictures.
+
 ## License
 
 WhosLive Studio is GPL-3.0-or-later (`LICENSE`), the same model as Streamlabs Desktop, which ships the same engine.
@@ -207,7 +221,7 @@ Game capture and browser sources are not kept warm across a scene change: they a
 
 ## Engine capabilities
 
-`whosliveDesktop.engine.version` stays **3**. The web already treats `version >= 4` together with `pictures: true` as per-platform renditions, which this build does not advertise. Gate the behaviour below on `engine.capabilities`. When a flag is missing, keep sending scenes exactly as today: images and GIFs inside overlay planes, videos and phone cameras as overlay WebRTC tracks, cameras with effects on the overlay path. This build still accepts those scenes.
+`whosliveDesktop.engine.version` is **4**, and `engine.pictures` is **true**. The web treats `version >= 4` together with `pictures: true` as per-platform renditions. Gate the behaviour below on `engine.capabilities`. When a flag is missing, keep sending scenes exactly as today: images and GIFs inside overlay planes, videos and phone cameras as overlay WebRTC tracks, cameras with effects on the overlay path. This build still accepts those scenes.
 
 ```js
 engine.capabilities = {
