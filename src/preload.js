@@ -147,13 +147,13 @@ if (hello?.trusted) {
      *  null when this install doesn't have it; Studio then keeps its browser capture and encoder. */
     engine: hello.engine
       ? {
-          version: 3,
-          /** What this build can do beyond version 3. The web keeps today's scenes when a flag is absent.
-           *  version stays 3: the web already uses version >= 4 with `pictures: true` for per-platform renditions.
-           *  This build can encode extra pictures (`r1`, `r2`, …) but does not advertise them yet, so Studio still
-           *  plans one main picture and Go Live stays as it is until the web planner splits destinations.
+          version: 4,
+          /** Extra horizontal pictures (`r1`, `r2`, …). Studio plans those only when version is at least 4 and this is true. */
+          pictures: true,
+          /** What this build can do beyond the version 3 scene contract. The web keeps today's scenes when a flag is absent.
            *  The contract for each flag is in docs/native-engine.md, "Engine capabilities". */
           capabilities: {
+            pictures: true,
             nativeImages: true,
             nativeMedia: true,
             chromaKey: true,
@@ -213,7 +213,7 @@ if (hello?.trusted) {
            *  the vertical picture's own preview (its 9:16 tile), shown once its scene is set (setVerticalScene). */
           preview: (rect, show = true, canvas = "main") => engineCall("preview", { rect, show, canvas: canvas === "vertical" ? "vertical" : "main" }),
           stream: {
-            /** cfg.canvas: "vertical" streams the vertical picture (its own output); the main one otherwise. Extra pictures (`r1`, `r2`) are accepted by the engine but not advertised until Studio plans them. */
+            /** cfg.canvas: "vertical" streams the vertical picture (its own output); the main one otherwise. Extra pictures (`r1`, `r2`) are advertised with version 4 and `pictures: true`. */
             start: (cfg) => engineCall("startStream", cfg),
             reconnect: (url, canvas) => engineCall("reconnectStream", { url, canvas }),
             stop: (canvas) => engineCall("stopStream", { canvas })
