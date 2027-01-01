@@ -24,6 +24,7 @@ import { promptText } from "./prompt.js";
 import { loadSettings, MAX_LOCAL_PAGES, saveSettings } from "./settings.js";
 import { parseSignInReturn, signInLink } from "./signIn.js";
 import { chromeIdentity, cleanStudioUrl, isBlank, MENU_ACTIONS, openTarget, originOf, STUDIO_CHOICES, trustedOrigins } from "./studio.js";
+import { opensObs } from "./connectObs.js";
 import { UpdateBanner } from "./updateBanner.js";
 import { AppUpdates } from "./updates.js";
 import { createAppLog } from "./appLog.js";
@@ -217,12 +218,15 @@ const STUDIO_PERMISSIONS = new Set([
   "window-management",
   "speaker-selection",
   "fileSystem",
-  "screen-wake-lock"
+  "screen-wake-lock",
+  // Connect OBS hands its request to the WhosLive plugin in the OBS on this PC.
+  "loopback-network"
 ]);
 function setUpSession() {
   const s = session.defaultSession;
   s.setPermissionRequestHandler((wc, permission, cb, details) => {
-    cb(STUDIO_PERMISSIONS.has(permission) && isTrusted(details.requestingUrl || wc.getURL()));
+    const allowed = STUDIO_PERMISSIONS.has(permission) || (permission === "openExternal" && opensObs(details.externalURL));
+    cb(allowed && isTrusted(details.requestingUrl || wc.getURL()));
   });
   s.setPermissionCheckHandler((wc, permission, origin) => STUDIO_PERMISSIONS.has(permission) && isTrusted(origin || wc?.getURL()));
   s.setDisplayMediaRequestHandler((req, cb) => {
